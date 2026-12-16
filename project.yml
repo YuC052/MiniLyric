@@ -1,0 +1,21 @@
+name: MiniLyric
+options:
+  bundleIdPrefix: com.minilyric
+  deploymentTarget:
+    iOS: "15.0"
+
+targets:
+  MiniLyric:
+    type: application
+    platform: iOS
+    sources:
+      - path: MiniLyric
+    settings:
+      base:
+        INFOPLIST_FILE: MiniLyric/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.minilyric.app
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        ENABLE_BITCODE: "NO"
