@@ -1,31 +1,31 @@
 import SwiftUI
 import AVFoundation
 
-// 关键修复：直接将 AVSampleBufferDisplayLayer 作为视图根图层，自动跟随 SwiftUI 布局尺寸
-final class SampleBufferDisplayView: UIView {
-    override class var layerClass: AnyClass {
-        AVSampleBufferDisplayLayer.self
+// 画中画源视图：仅作为系统 PiP 动画的起点，真正内容由 LyricsPiPViewController 渲染
+final class PiPSourceView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 1.0)
     }
 
-    var displayLayer: AVSampleBufferDisplayLayer {
-        layer as! AVSampleBufferDisplayLayer
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        backgroundColor = UIColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 1.0)
     }
 }
 
 struct PiPHostView: UIViewRepresentable {
-    let onLayerReady: (AVSampleBufferDisplayLayer) -> Void
+    let onViewReady: (UIView) -> Void
 
-    func makeUIView(context: Context) -> SampleBufferDisplayView {
-        let view = SampleBufferDisplayView()
-        view.backgroundColor = .clear
-        view.displayLayer.videoGravity = .resizeAspect
+    func makeUIView(context: Context) -> PiPSourceView {
+        let view = PiPSourceView()
         DispatchQueue.main.async {
-            onLayerReady(view.displayLayer)
+            onViewReady(view)
         }
         return view
     }
 
-    func updateUIView(_ uiView: SampleBufferDisplayView, context: Context) {}
+    func updateUIView(_ uiView: PiPSourceView, context: Context) {}
 }
 
 struct ContentView: View {
@@ -43,12 +43,30 @@ struct ContentView: View {
                 .padding(.top, 16)
 
             // 画中画实时预览与宿主视图
-            PiPHostView { layer in
-                pipRenderer.attach(
-                    displayLayer: layer,
-                    initialCurrent: lyricManager.currentLyric,
-                    initialNext: lyricManager.nextLyric
-                )
+            ZStack {
+                PiPHostView { view in
+                    pipRenderer.attach(
+                        sourceView: view,
+                        initialCurrent: lyricManager.currentLyric,
+                        initialNext: lyricManager.nextLyric
+                    )
+                }
+                VStack(spacing: 2) {
+                    Text(lyricManager.currentLyric)
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                    if !lyricManager.nextLyric.isEmpty {
+                        Text(lyricManager.nextLyric)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(Color(white: 0.68))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.5)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .allowsHitTesting(false)
             }
             .frame(maxWidth: .infinity)
             .frame(height: 84)

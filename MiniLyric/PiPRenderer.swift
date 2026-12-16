@@ -3,13 +3,68 @@ import AVFoundation
 import UIKit
 import Combine
 
-final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBufferPlaybackDelegate, AVPictureInPictureControllerDelegate {
+final class LyricsPiPViewController: AVPictureInPictureVideoCallViewController {
+    private let currentLabel = UILabel()
+    private let nextLabel = UILabel()
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 1.0)
+        configure(currentLabel, size: 56, weight: .bold, color: .white)
+        configure(nextLabel, size: 36, weight: .medium, color: UIColor(white: 0.68, alpha: 1.0))
+        view.addSubview(currentLabel)
+        view.addSubview(nextLabel)
+    }
+
+    private func configure(_ label: UILabel, size: CGFloat, weight: UIFont.Weight, color: UIColor) {
+        label.textColor = color
+        label.font = .systemFont(ofSize: size, weight: weight)
+        label.textAlignment = .center
+        label.numberOfLines = 1
+        label.adjustsFontSizeToFitWidth = true
+        label.minimumScaleFactor = 0.35
+        label.lineBreakMode = .byTruncatingTail
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        layoutLabels()
+    }
+
+    private func layoutLabels() {
+        let bounds = view.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let inset: CGFloat = 24
+        let width = max(0, bounds.width - inset * 2)
+        let hasNext = !(nextLabel.text ?? "").isEmpty
+        if hasNext {
+            let topHeight = bounds.height * 0.58
+            currentLabel.frame = CGRect(x: inset, y: 0, width: width, height: topHeight)
+            nextLabel.frame = CGRect(x: inset, y: topHeight, width: width, height: bounds.height - topHeight)
+        } else {
+            currentLabel.frame = CGRect(x: inset, y: 0, width: width, height: bounds.height)
+            nextLabel.frame = .zero
+        }
+    }
+
+    func update(current: String, next: String) {
+        if !isViewLoaded {
+            loadViewIfNeeded()
+        }
+        currentLabel.text = current
+        nextLabel.text = next
+        nextLabel.isHidden = next.isEmpty
+        layoutLabels()
+    }
+}
+
+final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
     @Published var isPiPActive: Bool = false
     @Published var errorMessage: String = ""
 
-    private weak var displayLayer: AVSampleBufferDisplayLayer?
+    private weak var sourceView: UIView?
     private var pipController: AVPictureInPictureController?
-    private let canvasSize = CGSize(width: 900, height: 200)
+    private let pipContentViewController = LyricsPiPViewController()
     private var pipRetryCount: Int = 0
     private var retryWorkItem: DispatchWorkItem?
 
@@ -18,29 +73,28 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         setupAudioSession()
     }
 
-    func attach(displayLayer: AVSampleBufferDisplayLayer, initialCurrent: String, initialNext: String) {
-        guard self.displayLayer !== displayLayer else { return }
-        self.displayLayer = displayLayer
-        displayLayer.videoGravity = .resizeAspect
+    func attach(sourceView: UIView, initialCurrent: String, initialNext: String) {
+        pipContentViewController.update(current: initialCurrent, next: initialNext)
+        guard self.sourceView !== sourceView else { return }
+        self.sourceView = sourceView
         setupAudioSession()
 
-        if AVPictureInPictureController.isPictureInPictureSupported() {
-            let source = AVPictureInPictureController.ContentSource(
-                sampleBufferDisplayLayer: displayLayer,
-                playbackDelegate: self
-            )
-            let controller = AVPictureInPictureController(contentSource: source)
-            controller.delegate = self
-            controller.requiresLinearPlayback = true
-            controller.canStartPictureInPictureAutomaticallyFromInline = true
-            self.pipController = controller
-        } else {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
             DispatchQueue.main.async {
                 self.errorMessage = "当前设备不支持画中画"
             }
+            return
         }
 
-        renderText(current: initialCurrent, next: initialNext)
+        pipContentViewController.preferredContentSize = CGSize(width: 640, height: 180)
+        let source = AVPictureInPictureController.ContentSource(
+            activeVideoCallSourceView: sourceView,
+            contentViewController: pipContentViewController
+        )
+        let controller = AVPictureInPictureController(contentSource: source)
+        controller.delegate = self
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        self.pipController = controller
     }
 
     private func setupAudioSession() {
@@ -95,153 +149,13 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     }
 
     func renderText(current: String, next: String) {
-        guard let layer = displayLayer,
-              let pixelBuffer = createPixelBuffer(current: current, next: next),
-              let sampleBuffer = createSampleBuffer(from: pixelBuffer) else { return }
-        if layer.status == .failed {
-            layer.flush()
-        }
-        layer.flush()
-        layer.enqueue(sampleBuffer)
-    }
-
-    private func fittedFont(text: String, maxSize: CGFloat, minSize: CGFloat, weight: UIFont.Weight) -> UIFont {
-        let maxWidth = canvasSize.width - 64
-        var size = maxSize
-        while size > minSize {
-            let font = UIFont.systemFont(ofSize: size, weight: weight)
-            let width = (text as NSString).size(withAttributes: [.font: font]).width
-            if width <= maxWidth {
-                return font
-            }
-            size -= 2
-        }
-        return UIFont.systemFont(ofSize: minSize, weight: weight)
-    }
-
-    private func createPixelBuffer(current: String, next: String) -> CVPixelBuffer? {
-        var buffer: CVPixelBuffer?
-        let attrs: [String: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey as String: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
-        ]
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            Int(canvasSize.width),
-            Int(canvasSize.height),
-            kCVPixelFormatType_32BGRA,
-            attrs as CFDictionary,
-            &buffer
-        )
-        guard status == kCVReturnSuccess, let pixelBuffer = buffer else { return nil }
-
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
-
-        guard let context = CGContext(
-            data: CVPixelBufferGetBaseAddress(pixelBuffer),
-            width: Int(canvasSize.width),
-            height: Int(canvasSize.height),
-            bitsPerComponent: 8,
-            bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return nil }
-
-        // 深色背景
-        context.setFillColor(UIColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 1.0).cgColor)
-        context.fill(CGRect(origin: .zero, size: canvasSize))
-
-        UIGraphicsPushContext(context)
-        context.translateBy(x: 0, y: canvasSize.height)
-        context.scaleBy(x: 1, y: -1)
-
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        paragraph.lineBreakMode = .byTruncatingTail
-
-        let currentAttrs: [NSAttributedString.Key: Any] = [
-            .font: fittedFont(text: current, maxSize: 42, minSize: 20, weight: .bold),
-            .foregroundColor: UIColor.white,
-            .paragraphStyle: paragraph
-        ]
-
-        let nextAttrs: [NSAttributedString.Key: Any] = [
-            .font: fittedFont(text: next, maxSize: 28, minSize: 14, weight: .medium),
-            .foregroundColor: UIColor(white: 0.65, alpha: 1.0),
-            .paragraphStyle: paragraph
-        ]
-
-        if next.isEmpty {
-            let singleRect = CGRect(x: 32, y: (canvasSize.height - 56) / 2, width: canvasSize.width - 64, height: 64)
-            (current as NSString).draw(in: singleRect, withAttributes: currentAttrs)
+        if Thread.isMainThread {
+            pipContentViewController.update(current: current, next: next)
         } else {
-            let topRect = CGRect(x: 32, y: 38, width: canvasSize.width - 64, height: 60)
-            let bottomRect = CGRect(x: 32, y: 112, width: canvasSize.width - 64, height: 48)
-            (current as NSString).draw(in: topRect, withAttributes: currentAttrs)
-            (next as NSString).draw(in: bottomRect, withAttributes: nextAttrs)
-        }
-
-        UIGraphicsPopContext()
-        return pixelBuffer
-    }
-
-    private func createSampleBuffer(from pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
-        var formatDesc: CMVideoFormatDescription?
-        let formatStatus = CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            formatDescriptionOut: &formatDesc
-        )
-        guard formatStatus == noErr, let format = formatDesc else { return nil }
-
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 30),
-            presentationTimeStamp: .zero,
-            decodeTimeStamp: .invalid
-        )
-
-        var sampleBuffer: CMSampleBuffer?
-        let status = CMSampleBufferCreateReadyWithImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            formatDescription: format,
-            sampleTiming: &timing,
-            sampleBufferOut: &sampleBuffer
-        )
-        guard status == noErr, let buffer = sampleBuffer else { return nil }
-
-        // 关键修复：强制立即显示帧，否则 AVSampleBufferDisplayLayer 可能保持黑屏并触发 Pegasus -1003
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: true),
-           CFArrayGetCount(attachments) > 0 {
-            let rawDict: UnsafeRawPointer? = CFArrayGetValueAtIndex(attachments, 0)
-            if let rawDict = rawDict {
-                let dict = unsafeBitCast(rawDict, to: CFMutableDictionary.self)
-                CFDictionarySetValue(
-                    dict,
-                    Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-                )
+            DispatchQueue.main.async { [weak self] in
+                self?.pipContentViewController.update(current: current, next: next)
             }
         }
-        return buffer
-    }
-
-    // MARK: - AVPictureInPictureSampleBufferPlaybackDelegate
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {}
-
-    func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
-        CMTimeRange(start: .zero, duration: .positiveInfinity)
-    }
-
-    func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
-        false
-    }
-
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
-
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
-        completionHandler()
     }
 
     // MARK: - AVPictureInPictureControllerDelegate
