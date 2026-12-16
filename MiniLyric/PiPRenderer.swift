@@ -7,7 +7,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     @Published var isPiPActive: Bool = false
     @Published var errorMessage: String = ""
 
-    let displayLayer = AVSampleBufferDisplayLayer()
+    private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
     private let canvasSize = CGSize(width: 900, height: 200)
     private var pipRetryCount: Int = 0
@@ -16,7 +16,13 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     override init() {
         super.init()
         setupAudioSession()
+    }
+
+    func attach(displayLayer: AVSampleBufferDisplayLayer, initialCurrent: String, initialNext: String) {
+        guard self.displayLayer !== displayLayer else { return }
+        self.displayLayer = displayLayer
         displayLayer.videoGravity = .resizeAspect
+        setupAudioSession()
 
         if AVPictureInPictureController.isPictureInPictureSupported() {
             let source = AVPictureInPictureController.ContentSource(
@@ -29,25 +35,29 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
             controller.canStartPictureInPictureAutomaticallyFromInline = true
             self.pipController = controller
         } else {
-            errorMessage = "当前设备不支持画中画"
+            DispatchQueue.main.async {
+                self.errorMessage = "当前设备不支持画中画"
+            }
         }
 
-        renderText(current: "MiniLyric 准备就绪", next: "点击下方按钮开启桌面悬浮歌词")
+        renderText(current: initialCurrent, next: initialNext)
     }
 
     private func setupAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
             try session.setActive(true)
         } catch {
-            errorMessage = "音频会话初始化失败：\(error.localizedDescription)"
+            DispatchQueue.main.async {
+                self.errorMessage = "音频会话初始化失败：\(error.localizedDescription)"
+            }
         }
     }
 
     func togglePiP(currentText: String, nextText: String) {
         guard let pip = pipController else {
-            errorMessage = "画中画控制器未初始化"
+            errorMessage = "画中画控制器尚未就绪，请稍后再试"
             return
         }
         if pip.isPictureInPictureActive {
@@ -61,15 +71,38 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
             errorMessage = ""
             setupAudioSession()
             renderText(current: currentText, next: nextText)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self = self, let pip = self.pipController else { return }
+                self.startPiPWhenReady(pip: pip, attemptsLeft: 4)
+            }
+        }
+    }
+
+    private func startPiPWhenReady(pip: AVPictureInPictureController, attemptsLeft: Int) {
+        guard !pip.isPictureInPictureActive else { return }
+        if pip.isPictureInPicturePossible {
             pip.startPictureInPicture()
+            return
+        }
+        if attemptsLeft > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self = self, let pip = self.pipController else { return }
+                self.startPiPWhenReady(pip: pip, attemptsLeft: attemptsLeft - 1)
+            }
+        } else {
+            errorMessage = "画中画暂不可用，请确认系统设置中画中画已开启后重试"
         }
     }
 
     func renderText(current: String, next: String) {
-        guard let pixelBuffer = createPixelBuffer(current: current, next: next),
+        guard let layer = displayLayer,
+              let pixelBuffer = createPixelBuffer(current: current, next: next),
               let sampleBuffer = createSampleBuffer(from: pixelBuffer) else { return }
-        displayLayer.flush()
-        displayLayer.enqueue(sampleBuffer)
+        if layer.status == .failed {
+            layer.flush()
+        }
+        layer.flush()
+        layer.enqueue(sampleBuffer)
     }
 
     private func fittedFont(text: String, maxSize: CGFloat, minSize: CGFloat, weight: UIFont.Weight) -> UIFont {
@@ -155,28 +188,43 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
 
     private func createSampleBuffer(from pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
         var formatDesc: CMVideoFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(
+        let formatStatus = CMVideoFormatDescriptionCreateForImageBuffer(
             allocator: kCFAllocatorDefault,
             imageBuffer: pixelBuffer,
             formatDescriptionOut: &formatDesc
         )
-        guard let format = formatDesc else { return nil }
+        guard formatStatus == noErr, let format = formatDesc else { return nil }
 
         var timing = CMSampleTimingInfo(
-            duration: .invalid,
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: .zero,
             decodeTimeStamp: .invalid
         )
 
         var sampleBuffer: CMSampleBuffer?
-        CMSampleBufferCreateReadyWithImageBuffer(
+        let status = CMSampleBufferCreateReadyWithImageBuffer(
             allocator: kCFAllocatorDefault,
             imageBuffer: pixelBuffer,
             formatDescription: format,
             sampleTiming: &timing,
             sampleBufferOut: &sampleBuffer
         )
-        return sampleBuffer
+        guard status == noErr, let buffer = sampleBuffer else { return nil }
+
+        // 关键修复：强制立即显示帧，否则 AVSampleBufferDisplayLayer 可能保持黑屏并触发 Pegasus -1003
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let rawDict: UnsafeRawPointer? = CFArrayGetValueAtIndex(attachments, 0)
+            if let rawDict = rawDict {
+                let dict = unsafeBitCast(rawDict, to: CFMutableDictionary.self)
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
+            }
+        }
+        return buffer
     }
 
     // MARK: - AVPictureInPictureSampleBufferPlaybackDelegate
@@ -223,10 +271,9 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
                 self.retryWorkItem?.cancel()
                 self.errorMessage = "正在重试开启悬浮歌词..."
                 let work = DispatchWorkItem { [weak self] in
-                    guard let self = self else { return }
-                    guard let pip = self.pipController, !pip.isPictureInPictureActive else { return }
+                    guard let self = self, let pip = self.pipController else { return }
                     self.setupAudioSession()
-                    pip.startPictureInPicture()
+                    self.startPiPWhenReady(pip: pip, attemptsLeft: 2)
                 }
                 self.retryWorkItem = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)

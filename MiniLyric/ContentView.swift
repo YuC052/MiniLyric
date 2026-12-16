@@ -1,22 +1,31 @@
 import SwiftUI
 import AVFoundation
 
-struct PiPHostView: UIViewRepresentable {
-    let layer: AVSampleBufferDisplayLayer
+// 关键修复：直接将 AVSampleBufferDisplayLayer 作为视图根图层，自动跟随 SwiftUI 布局尺寸
+final class SampleBufferDisplayView: UIView {
+    override class var layerClass: AnyClass {
+        AVSampleBufferDisplayLayer.self
+    }
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+    var displayLayer: AVSampleBufferDisplayLayer {
+        layer as! AVSampleBufferDisplayLayer
+    }
+}
+
+struct PiPHostView: UIViewRepresentable {
+    let onLayerReady: (AVSampleBufferDisplayLayer) -> Void
+
+    func makeUIView(context: Context) -> SampleBufferDisplayView {
+        let view = SampleBufferDisplayView()
         view.backgroundColor = .clear
-        view.layer.addSublayer(layer)
+        view.displayLayer.videoGravity = .resizeAspect
+        DispatchQueue.main.async {
+            onLayerReady(view.displayLayer)
+        }
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.frame = uiView.bounds
-        CATransaction.commit()
-    }
+    func updateUIView(_ uiView: SampleBufferDisplayView, context: Context) {}
 }
 
 struct ContentView: View {
@@ -34,11 +43,21 @@ struct ContentView: View {
                 .padding(.top, 16)
 
             // 画中画实时预览与宿主视图
-            PiPHostView(layer: pipRenderer.displayLayer)
-                .frame(maxWidth: .infinity)
-                .frame(height: 84)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .padding(.horizontal)
+            PiPHostView { layer in
+                pipRenderer.attach(
+                    displayLayer: layer,
+                    initialCurrent: lyricManager.currentLyric,
+                    initialNext: lyricManager.nextLyric
+                )
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 84)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.white.opacity(0.15), lineWidth: 1)
+            )
+            .padding(.horizontal)
 
             VStack(spacing: 6) {
                 Text(lyricManager.trackTitle)
@@ -102,6 +121,8 @@ struct ContentView: View {
                     Text(pipRenderer.errorMessage)
                         .font(.caption)
                         .foregroundColor(.red)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
                 }
             }
             .padding(.bottom, 16)
