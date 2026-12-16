@@ -10,6 +10,8 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     let displayLayer = AVSampleBufferDisplayLayer()
     private var pipController: AVPictureInPictureController?
     private let canvasSize = CGSize(width: 900, height: 200)
+    private var pipRetryCount: Int = 0
+    private var retryWorkItem: DispatchWorkItem?
 
     override init() {
         super.init()
@@ -49,8 +51,14 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
             return
         }
         if pip.isPictureInPictureActive {
+            retryWorkItem?.cancel()
+            retryWorkItem = nil
             pip.stopPictureInPicture()
         } else {
+            retryWorkItem?.cancel()
+            retryWorkItem = nil
+            pipRetryCount = 0
+            errorMessage = ""
             setupAudioSession()
             renderText(current: currentText, next: nextText)
             pip.startPictureInPicture()
@@ -191,6 +199,9 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     // MARK: - AVPictureInPictureControllerDelegate
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DispatchQueue.main.async {
+            self.retryWorkItem?.cancel()
+            self.retryWorkItem = nil
+            self.pipRetryCount = 0
             self.isPiPActive = true
             self.errorMessage = ""
         }
@@ -198,12 +209,29 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DispatchQueue.main.async {
+            self.retryWorkItem?.cancel()
+            self.retryWorkItem = nil
             self.isPiPActive = false
         }
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         DispatchQueue.main.async {
+            let nsError = error as NSError
+            if nsError.domain == "PGPegasusErrorDomain", self.pipRetryCount < 2 {
+                self.pipRetryCount += 1
+                self.retryWorkItem?.cancel()
+                self.errorMessage = "正在重试开启悬浮歌词..."
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self else { return }
+                    guard let pip = self.pipController, !pip.isPictureInPictureActive else { return }
+                    self.setupAudioSession()
+                    pip.startPictureInPicture()
+                }
+                self.retryWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+                return
+            }
             self.isPiPActive = false
             self.errorMessage = "启动画中画失败：\(error.localizedDescription)"
         }
