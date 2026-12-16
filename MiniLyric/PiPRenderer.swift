@@ -60,11 +60,22 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     func renderText(current: String, next: String) {
         guard let pixelBuffer = createPixelBuffer(current: current, next: next),
               let sampleBuffer = createSampleBuffer(from: pixelBuffer) else { return }
-        if displayLayer.status == .failed {
-            displayLayer.flush()
-        }
         displayLayer.flush()
         displayLayer.enqueue(sampleBuffer)
+    }
+
+    private func fittedFont(text: String, maxSize: CGFloat, minSize: CGFloat, weight: UIFont.Weight) -> UIFont {
+        let maxWidth = canvasSize.width - 64
+        var size = maxSize
+        while size > minSize {
+            let font = UIFont.systemFont(ofSize: size, weight: weight)
+            let width = (text as NSString).size(withAttributes: [.font: font]).width
+            if width <= maxWidth {
+                return font
+            }
+            size -= 2
+        }
+        return UIFont.systemFont(ofSize: minSize, weight: weight)
     }
 
     private func createPixelBuffer(current: String, next: String) -> CVPixelBuffer? {
@@ -109,13 +120,13 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         paragraph.lineBreakMode = .byTruncatingTail
 
         let currentAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.boldSystemFont(ofSize: 42),
+            .font: fittedFont(text: current, maxSize: 42, minSize: 20, weight: .bold),
             .foregroundColor: UIColor.white,
             .paragraphStyle: paragraph
         ]
 
         let nextAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 28, weight: .medium),
+            .font: fittedFont(text: next, maxSize: 28, minSize: 14, weight: .medium),
             .foregroundColor: UIColor(white: 0.65, alpha: 1.0),
             .paragraphStyle: paragraph
         ]

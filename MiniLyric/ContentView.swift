@@ -23,6 +23,10 @@ struct ContentView: View {
     @StateObject private var lyricManager = LyricManager()
     @StateObject private var pipRenderer = PiPRenderer()
 
+    private var lyricSnapshot: String {
+        "\(lyricManager.currentLyric)\u{1F}\(lyricManager.nextLyric)"
+    }
+
     var body: some View {
         VStack(spacing: 20) {
             Text("MiniLyric")
@@ -102,13 +106,7 @@ struct ContentView: View {
             }
             .padding(.bottom, 16)
         }
-        .onChange(of: lyricManager.currentLyric) { _ in
-            pipRenderer.renderText(
-                current: lyricManager.currentLyric,
-                next: lyricManager.nextLyric
-            )
-        }
-        .onChange(of: lyricManager.nextLyric) { _ in
+        .onChange(of: lyricSnapshot) { _ in
             pipRenderer.renderText(
                 current: lyricManager.currentLyric,
                 next: lyricManager.nextLyric
