@@ -11,6 +11,7 @@ final class LyricManager: ObservableObject {
     @Published var currentTranslation: String? = nil
     @Published var statusMessage: String = "就绪"
     @Published var lines: [LyricLine] = []
+    @Published var lyricsRevision: Int = 0
     @Published var artworkImage: UIImage? = nil
 
     private let player = MPMusicPlayerController.systemMusicPlayer
@@ -98,6 +99,7 @@ final class LyricManager: ObservableObject {
         guard requestSequence == token else { return }
         guard !result.lines.isEmpty else {
             lines = []
+            lyricsRevision += 1
             currentLyric = "暂未找到该歌曲歌词"
             nextLyric = ""
             currentTranslation = nil
@@ -106,6 +108,7 @@ final class LyricManager: ObservableObject {
         }
 
         lines = result.lines
+        lyricsRevision += 1
         let wordHint = result.isWordByWord ? "逐字" : "逐行"
         let transHint: String
         switch result.translationSource {
@@ -114,7 +117,13 @@ final class LyricManager: ObservableObject {
         case .machine:
             transHint = "机翻兜底"
         case .none:
-            transHint = "无翻译"
+            if result.lines.isEmpty {
+                transHint = "无翻译(未获取到歌词)"
+            } else if LyricLanguageDetector.isChinese(result.lines.map { $0.text }.joined(separator: " ")) {
+                transHint = "无翻译(中文歌曲)"
+            } else {
+                transHint = "无翻译(人工翻译不足，机翻兜底中)"
+            }
         }
         let displaySource = result.source
             .replacingOccurrences(of: "NetEase-YRC", with: "网易云")

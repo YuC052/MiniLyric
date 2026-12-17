@@ -4,6 +4,29 @@ import CoreMedia
 import CoreVideo
 import CoreImage
 
+final class MeasuredTextBlock {
+    let textStorage: NSTextStorage
+    let layoutManager: NSLayoutManager
+    let textContainer: NSTextContainer
+    let size: CGSize
+
+    init(attributedString: NSAttributedString, maxWidth: CGFloat, maxLineCount: Int = 0) {
+        self.textStorage = NSTextStorage(attributedString: attributedString)
+        self.layoutManager = NSLayoutManager()
+        self.textContainer = NSTextContainer(size: CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+        self.textContainer.lineFragmentPadding = 0
+        self.textContainer.maximumNumberOfLines = maxLineCount
+        self.textContainer.lineBreakMode = maxLineCount == 1 ? .byTruncatingTail : .byWordWrapping
+
+        self.layoutManager.addTextContainer(self.textContainer)
+        self.textStorage.addLayoutManager(self.layoutManager)
+        self.layoutManager.ensureLayout(for: self.textContainer)
+
+        let usedRect = self.layoutManager.usedRect(for: self.textContainer)
+        self.size = CGSize(width: ceil(usedRect.width), height: ceil(usedRect.height))
+    }
+}
+
 struct LyricLayoutResult {
     let mainText: String
     let translation: String?
@@ -19,8 +42,9 @@ struct LyricLayoutResult {
     let transFontSize: CGFloat
     let nextFont: UIFont
     let nextFontSize: CGFloat
-    let mainLayoutManager: NSLayoutManager
-    let mainTextContainer: NSTextContainer
+    let mainBlock: MeasuredTextBlock
+    let transBlock: MeasuredTextBlock?
+    let nextBlock: MeasuredTextBlock?
     let mainHeight: CGFloat
     let transHeight: CGFloat
     let nextHeight: CGFloat
@@ -30,6 +54,9 @@ struct LyricLayoutResult {
     let totalHeight: CGFloat
     let showNextLine: Bool
     let hasTranslation: Bool
+
+    var mainLayoutManager: NSLayoutManager { mainBlock.layoutManager }
+    var mainTextContainer: NSTextContainer { mainBlock.textContainer }
 }
 
 enum LyricSampleBufferFactory {
@@ -38,7 +65,47 @@ enum LyricSampleBufferFactory {
 
     static func makeSampleBuffer(text: String) -> CMSampleBuffer? {
         let line = LyricLine(startTime: 0, endTime: 5, text: text, translation: nil, words: nil)
-        return makeSampleBuffer(currentLine: line, nextLine: nil, progress: 1.0, translation: nil, transition: 1.0, background: nil)
+        return makeSampleBuffer(
+            currentLine: line,
+            nextLine: nil,
+            progress: 1.0,
+            translation: nil,
+            previousLine: nil,
+            rawT: 1.0,
+            isSequentialAdvance: true,
+            background: nil
+        )
+    }
+
+    static func makeAttributedText(
+        _ text: String,
+        fontSize: CGFloat,
+        weight: UIFont.Weight,
+        color: UIColor,
+        maxLineCount: Int
+    ) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .left
+        paragraph.lineBreakMode = maxLineCount == 1 ? .byTruncatingTail : .byWordWrapping
+        paragraph.lineSpacing = 2
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: fontSize, weight: weight),
+            .foregroundColor: color,
+            .paragraphStyle: paragraph
+        ]
+        return NSAttributedString(string: text, attributes: attributes)
+    }
+
+    static func makeBlock(
+        _ text: String,
+        fontSize: CGFloat,
+        weight: UIFont.Weight,
+        color: UIColor,
+        maxWidth: CGFloat,
+        maxLineCount: Int
+    ) -> MeasuredTextBlock {
+        let attributed = makeAttributedText(text, fontSize: fontSize, weight: weight, color: color, maxLineCount: maxLineCount)
+        return MeasuredTextBlock(attributedString: attributed, maxWidth: maxWidth, maxLineCount: maxLineCount)
     }
 
     static func makeSampleBuffer(
@@ -46,7 +113,9 @@ enum LyricSampleBufferFactory {
         nextLine: LyricLine?,
         progress: Double,
         translation: String?,
-        transition: CGFloat,
+        previousLine: LyricLine? = nil,
+        rawT: CGFloat = 1.0,
+        isSequentialAdvance: Bool = true,
         background: CGImage?
     ) -> CMSampleBuffer? {
         let width = canvasWidth
@@ -138,126 +207,131 @@ enum LyricSampleBufferFactory {
         )
 
         let clampedProgress = min(max(progress, 0.0), 1.0)
-        let clampedTransition = min(max(transition, 0.0), 1.0)
+        let clampedRawT = min(max(rawT, 0.0), 1.0)
+        let eased = CGFloat(1.0 - pow(1.0 - Double(clampedRawT), 3.0))
 
-        context.saveGState()
-        context.translateBy(x: 0, y: (1.0 - clampedTransition) * 14.0)
-        context.setAlpha(0.2 + 0.8 * clampedTransition)
+        var outOffsetY: CGFloat = 0
+        var outAlpha: CGFloat = 0
+        var inOffsetY: CGFloat = 0
+        var inScale: CGFloat = 1.0
+        var inAlpha: CGFloat = 1.0
+        var transOffsetY: CGFloat = 0
+        var transAlpha: CGFloat = 1.0
+        var nextOffsetY: CGFloat = 0
+        var nextAlpha: CGFloat = 1.0
 
-        let origin = CGPoint(x: layout.horizontalPadding, y: layout.mainOriginY)
-        let brightLM = layout.mainLayoutManager
-        brightLM.ensureLayout(for: layout.mainTextContainer)
-        let fullGlyphRange = brightLM.glyphRange(for: layout.mainTextContainer)
-
-        let dimLayout = makeTextLayout(
-            text: displayText,
-            fontSize: layout.mainFontSize,
-            weight: .bold,
-            color: UIColor.white.withAlphaComponent(0.35),
-            maxWidth: layout.maxWidth,
-            maxLines: 0
-        )
-        let dimLM = dimLayout.layoutManager
-        let dimContainer = dimLayout.container
-        dimLM.ensureLayout(for: dimContainer)
-        if fullGlyphRange.length > 0 {
-            dimLM.drawGlyphs(forGlyphRange: dimLM.glyphRange(for: dimContainer), at: origin)
+        if clampedRawT >= 1.0 {
+            outOffsetY = 0
+            outAlpha = 0
+            inOffsetY = 0
+            inScale = 1.0
+            inAlpha = 1.0
+            transOffsetY = 0
+            transAlpha = 1.0
+            nextOffsetY = 0
+            nextAlpha = 1.0
+        } else if isSequentialAdvance {
+            outOffsetY = -eased * 42.0
+            outAlpha = max(0.0, 1.0 - eased * 1.45)
+            inOffsetY = (1.0 - eased) * 40.0
+            inScale = 0.88 + 0.12 * eased
+            inAlpha = 0.35 + 0.65 * eased
+            transOffsetY = (1.0 - eased) * 26.0
+            let transT = min(max((clampedRawT - 0.14) / 0.86, 0.0), 1.0)
+            transAlpha = transT * transT * (3.0 - 2.0 * transT)
+            nextOffsetY = (1.0 - eased) * 20.0
+            nextAlpha = eased
+        } else {
+            outOffsetY = 0
+            outAlpha = max(0.0, 1.0 - eased)
+            inOffsetY = 0
+            inScale = 1.0
+            inAlpha = eased
+            transOffsetY = 0
+            transAlpha = eased
+            nextOffsetY = 0
+            nextAlpha = eased
         }
 
-        let utf16Length = (displayText as NSString).length
-        let sweepChars = Double(utf16Length) * clampedProgress
-
-        if fullGlyphRange.length > 0 {
-            brightLM.enumerateLineFragments(forGlyphRange: fullGlyphRange) { _, lineUsedRect, _, glyphRange, _ in
-                let charRange = brightLM.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
-                let lineStartChar = charRange.location
-                let lineEndChar = charRange.location + charRange.length
-                let lineRect = lineUsedRect.offsetBy(dx: origin.x, dy: origin.y)
-
-                if sweepChars >= Double(lineEndChar) {
-                    context.saveGState()
-                    context.setShadow(offset: .zero, blur: 6, color: UIColor.white.withAlphaComponent(0.35).cgColor)
-                    brightLM.drawGlyphs(forGlyphRange: glyphRange, at: origin)
-                    context.restoreGState()
-                } else if sweepChars > Double(lineStartChar) && charRange.length > 0 {
-                    let rawLocal = Int(floor(sweepChars)) - lineStartChar
-                    let localChar = max(0, min(charRange.length - 1, rawLocal))
-                    let glyphAt = dimLM.glyphIndexForCharacter(at: lineStartChar + localChar)
-                    let glyphRect = dimLM.boundingRect(forGlyphRange: NSRange(location: glyphAt, length: 1), in: dimContainer)
-                    let fractional = CGFloat(sweepChars - floor(sweepChars))
-                    let sweepX = origin.x + glyphRect.minX + glyphRect.width * fractional
-
-                    context.saveGState()
-                    context.clip(to: lineRect.insetBy(dx: -8, dy: -8))
-                    context.beginTransparencyLayer(auxiliaryInfo: nil)
-                    context.setShadow(offset: .zero, blur: 6, color: UIColor.white.withAlphaComponent(0.35).cgColor)
-                    brightLM.drawGlyphs(forGlyphRange: glyphRange, at: origin)
-                    context.setShadow(offset: .zero, blur: 0, color: nil)
-                    context.setBlendMode(.destinationIn)
-
-                    let feather: CGFloat = 22
-                    let startPoint = CGPoint(x: sweepX - feather * 0.6, y: lineRect.minY)
-                    let endPoint = CGPoint(x: sweepX + feather * 0.4, y: lineRect.minY)
-                    let featherColors = [
-                        UIColor.white.cgColor,
-                        UIColor.white.withAlphaComponent(0.0).cgColor
-                    ] as CFArray
-                    if let gradient = CGGradient(colorsSpace: colorSpace, colors: featherColors, locations: [0.0, 1.0]) {
-                        context.drawLinearGradient(
-                            gradient,
-                            start: startPoint,
-                            end: endPoint,
-                            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-                        )
-                    }
-                    context.endTransparencyLayer()
-                    context.restoreGState()
+        // 1. Previous line gracefully exits (only while rawT < 1)
+        if clampedRawT < 1.0, let previousLine = previousLine, outAlpha > 0.001 {
+            if let context = UIGraphicsGetCurrentContext() {
+                context.saveGState()
+                context.translateBy(x: 0, y: outOffsetY)
+                context.setAlpha(outAlpha)
+                let previousMainText = previousLine.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !previousMainText.isEmpty {
+                    let previousMainBlock = makeBlock(
+                        previousMainText,
+                        fontSize: layout.mainFontSize,
+                        weight: .bold,
+                        color: .white,
+                        maxWidth: layout.maxWidth,
+                        maxLineCount: 0
+                    )
+                    previousMainBlock.layoutManager.drawGlyphs(
+                        forGlyphRange: previousMainBlock.layoutManager.glyphRange(for: previousMainBlock.textContainer),
+                        at: CGPoint(x: layout.horizontalPadding, y: layout.mainOriginY)
+                    )
                 }
+                if let previousTranslation = previousLine.translation?.trimmingCharacters(in: .whitespacesAndNewlines), !previousTranslation.isEmpty {
+                    let previousTransBlock = makeBlock(
+                        previousTranslation,
+                        fontSize: layout.transFontSize,
+                        weight: .medium,
+                        color: UIColor.white.withAlphaComponent(0.72),
+                        maxWidth: layout.maxWidth,
+                        maxLineCount: 0
+                    )
+                    previousTransBlock.layoutManager.drawGlyphs(
+                        forGlyphRange: previousTransBlock.layoutManager.glyphRange(for: previousTransBlock.textContainer),
+                        at: CGPoint(x: layout.horizontalPadding, y: layout.transOriginY)
+                    )
+                }
+                context.restoreGState()
             }
         }
 
-        if let translationText = displayTranslation {
-            let transParagraph = NSMutableParagraphStyle()
-            transParagraph.alignment = .left
-            transParagraph.lineBreakMode = .byWordWrapping
-            transParagraph.lineSpacing = 2
-            let transAttributes: [NSAttributedString.Key: Any] = [
-                .font: layout.transFont,
-                .foregroundColor: UIColor.white.withAlphaComponent(0.72),
-                .paragraphStyle: transParagraph
-            ]
-            let transRect = CGRect(
-                x: layout.horizontalPadding,
-                y: layout.transOriginY,
-                width: layout.maxWidth,
-                height: layout.transHeight + 2
+        // 2. New main lyric: base dim text drawn directly on canvas, highlight overlaid from offscreen image
+        let dimBlock = makeBlock(
+            displayText,
+            fontSize: layout.mainFontSize,
+            weight: .bold,
+            color: UIColor.white.withAlphaComponent(0.36),
+            maxWidth: layout.maxWidth,
+            maxLineCount: 0
+        )
+        let mainOrigin = CGPoint(x: layout.horizontalPadding, y: layout.mainOriginY)
+        let mainAnchor = CGPoint(x: layout.horizontalPadding, y: layout.mainOriginY + layout.mainHeight / 2.0)
+
+        if let context = UIGraphicsGetCurrentContext() {
+            context.saveGState()
+            context.setAlpha(inAlpha)
+            context.translateBy(x: mainAnchor.x, y: mainAnchor.y + inOffsetY)
+            context.scaleBy(x: inScale, y: inScale)
+            context.translateBy(x: -mainAnchor.x, y: -mainAnchor.y)
+
+            dimBlock.layoutManager.drawGlyphs(
+                forGlyphRange: dimBlock.layoutManager.glyphRange(for: dimBlock.textContainer),
+                at: mainOrigin
             )
-            NSAttributedString(string: translationText, attributes: transAttributes).draw(
-                with: transRect,
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                context: nil
-            )
+
+            if clampedProgress > 0.0, let highlightImage = makeHighlightImage(layout: layout, progress: clampedProgress) {
+                highlightImage.draw(at: CGPoint(x: mainOrigin.x - 8.0, y: mainOrigin.y - 8.0))
+            }
+
+            context.restoreGState()
         }
 
-        if layout.showNextLine, let nextText = displayNext {
-            let nextParagraph = NSMutableParagraphStyle()
-            nextParagraph.alignment = .left
-            nextParagraph.lineBreakMode = .byTruncatingTail
-            let nextAttributes: [NSAttributedString.Key: Any] = [
-                .font: layout.nextFont,
-                .foregroundColor: UIColor.white.withAlphaComponent(0.24),
-                .paragraphStyle: nextParagraph
-            ]
-            let nextRect = CGRect(
-                x: layout.horizontalPadding,
-                y: layout.nextOriginY,
-                width: layout.maxWidth,
-                height: layout.nextHeight + 2
-            )
-            (nextText as NSString).draw(in: nextRect, withAttributes: nextAttributes)
+        // 3. Translation: completely independent drawing
+        if let transBlock = layout.transBlock, layout.hasTranslation {
+            drawBlockIndependently(transBlock, at: CGPoint(x: layout.horizontalPadding, y: layout.transOriginY), alpha: transAlpha, offsetY: transOffsetY)
         }
 
-        context.restoreGState()
+        // 4. Next line preview: completely independent drawing
+        if layout.showNextLine, let nextBlock = layout.nextBlock {
+            drawBlockIndependently(nextBlock, at: CGPoint(x: layout.horizontalPadding, y: layout.nextOriginY), alpha: nextAlpha, offsetY: nextOffsetY)
+        }
 
         var formatDesc: CMVideoFormatDescription?
         let descStatus = CMVideoFormatDescriptionCreateForImageBuffer(
@@ -297,39 +371,88 @@ enum LyricSampleBufferFactory {
         return sb
     }
 
-    static func makeTextLayout(
-        text: String,
-        fontSize: CGFloat,
-        weight: UIFont.Weight,
-        color: UIColor,
-        maxWidth: CGFloat,
-        maxLines: Int
-    ) -> (storage: NSTextStorage, layoutManager: NSLayoutManager, container: NSTextContainer, height: CGFloat) {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .left
-        paragraph.lineBreakMode = maxLines == 1 ? .byTruncatingTail : .byWordWrapping
-        paragraph.lineSpacing = 2
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: fontSize, weight: weight),
-            .foregroundColor: color,
-            .paragraphStyle: paragraph
-        ]
-        let storage = NSTextStorage(attributedString: NSAttributedString(string: text, attributes: attributes))
-        let layoutManager = NSLayoutManager()
-        let container = NSTextContainer(size: CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        if maxLines > 0 {
-            container.maximumNumberOfLines = maxLines
-            container.lineBreakMode = .byTruncatingTail
-        } else {
-            container.maximumNumberOfLines = 0
-            container.lineBreakMode = .byWordWrapping
+    private static func drawBlockIndependently(_ block: MeasuredTextBlock, at point: CGPoint, alpha: CGFloat, offsetY: CGFloat) {
+        guard alpha > 0.001 else { return }
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        context.saveGState()
+        context.translateBy(x: 0, y: offsetY)
+        context.setAlpha(alpha)
+        block.layoutManager.drawGlyphs(
+            forGlyphRange: block.layoutManager.glyphRange(for: block.textContainer),
+            at: point
+        )
+        context.restoreGState()
+    }
+
+    private static func makeHighlightImage(layout: LyricLayoutResult, progress: Double) -> UIImage? {
+        let block = layout.mainBlock
+        let padding: CGFloat = 8.0
+        let imageSize = CGSize(width: block.size.width + padding * 2.0, height: block.size.height + padding * 2.0)
+        guard imageSize.width > 1.0, imageSize.height > 1.0 else { return nil }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: imageSize, format: format)
+        let clampedProgress = min(max(progress, 0.0), 1.0)
+
+        return renderer.image { rendererContext in
+            let context = rendererContext.cgContext
+            let layoutManager = block.layoutManager
+            let container = block.textContainer
+            layoutManager.ensureLayout(for: container)
+            let glyphRangeAll = layoutManager.glyphRange(for: container)
+            let origin = CGPoint(x: padding, y: padding)
+            let utf16Length = block.textStorage.length
+            let sweepChars = Double(utf16Length) * clampedProgress
+
+            layoutManager.enumerateLineFragments(forGlyphRange: glyphRangeAll) { _, lineUsedRect, _, glyphRange, _ in
+                let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+                let lineStartChar = charRange.location
+                let lineEndChar = charRange.location + charRange.length
+                let lineRect = lineUsedRect.offsetBy(dx: origin.x, dy: origin.y)
+
+                if sweepChars >= Double(lineEndChar) {
+                    context.saveGState()
+                    context.setShadow(offset: .zero, blur: 6, color: UIColor.white.withAlphaComponent(0.35).cgColor)
+                    layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: origin)
+                    context.restoreGState()
+                } else if sweepChars > Double(lineStartChar), charRange.length > 0 {
+                    let rawLocal = Int(floor(sweepChars)) - lineStartChar
+                    let localChar = max(0, min(charRange.length - 1, rawLocal))
+                    let glyphAt = layoutManager.glyphIndexForCharacter(at: lineStartChar + localChar)
+                    let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphAt, length: 1), in: container)
+                    let fractional = CGFloat(sweepChars - floor(sweepChars))
+                    let sweepX = origin.x + glyphRect.minX + glyphRect.width * fractional
+
+                    context.saveGState()
+                    context.clip(to: lineRect.insetBy(dx: -8, dy: -8))
+                    context.beginTransparencyLayer(auxiliaryInfo: nil)
+                    context.setShadow(offset: .zero, blur: 6, color: UIColor.white.withAlphaComponent(0.35).cgColor)
+                    layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: origin)
+                    context.setShadow(offset: .zero, blur: 0, color: nil)
+                    context.setBlendMode(.destinationIn)
+
+                    let feather: CGFloat = 22.0
+                    let startPoint = CGPoint(x: sweepX - feather * 0.6, y: lineRect.minY)
+                    let endPoint = CGPoint(x: sweepX + feather * 0.4, y: lineRect.minY)
+                    let featherColors = [
+                        UIColor.white.cgColor,
+                        UIColor.white.withAlphaComponent(0.0).cgColor
+                    ] as CFArray
+                    if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: featherColors, locations: [0.0, 1.0]) {
+                        context.drawLinearGradient(
+                            gradient,
+                            start: startPoint,
+                            end: endPoint,
+                            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                        )
+                    }
+                    context.endTransparencyLayer()
+                    context.restoreGState()
+                }
+            }
         }
-        layoutManager.addTextContainer(container)
-        storage.addLayoutManager(layoutManager)
-        layoutManager.ensureLayout(for: container)
-        let usedRect = layoutManager.usedRect(for: container)
-        return (storage, layoutManager, container, ceil(usedRect.height))
     }
 
     static func computeAdaptiveLayout(
@@ -349,17 +472,17 @@ enum LyricSampleBufferFactory {
         var showNextLine = !trimmedNext.isEmpty
 
         func mainHeightForSize(_ size: CGFloat) -> CGFloat {
-            return makeTextLayout(text: mainText, fontSize: size, weight: .bold, color: .white, maxWidth: maxWidth, maxLines: 0).height
+            return makeBlock(mainText, fontSize: size, weight: .bold, color: .white, maxWidth: maxWidth, maxLineCount: 0).size.height
         }
         func transHeightForMainSize(_ size: CGFloat) -> CGFloat {
             guard hasTranslation else { return 0 }
             let transSize = max(12, (size * 0.62).rounded())
-            return makeTextLayout(text: trimmedTrans, fontSize: transSize, weight: .medium, color: .white, maxWidth: maxWidth, maxLines: 0).height
+            return makeBlock(trimmedTrans, fontSize: transSize, weight: .medium, color: .white, maxWidth: maxWidth, maxLineCount: 0).size.height
         }
         func nextHeightForMainSize(_ size: CGFloat) -> CGFloat {
             guard showNextLine else { return 0 }
             let nextSize = max(12, (size * 0.54).rounded())
-            return makeTextLayout(text: trimmedNext, fontSize: nextSize, weight: .semibold, color: .white, maxWidth: maxWidth, maxLines: 1).height
+            return makeBlock(trimmedNext, fontSize: nextSize, weight: .semibold, color: .white, maxWidth: maxWidth, maxLineCount: 1).size.height
         }
         func totalHeightForMainSize(_ size: CGFloat) -> CGFloat {
             let mainHeight = mainHeightForSize(size)
@@ -409,14 +532,17 @@ enum LyricSampleBufferFactory {
         let gapMainToTrans = max(6, (mainFontSize * 0.18).rounded())
         let gapToNext = max(12, (mainFontSize * 0.36).rounded())
 
-        let mainLayout = makeTextLayout(text: mainText, fontSize: mainFontSize, weight: .bold, color: .white, maxWidth: maxWidth, maxLines: 0)
-        let mainHeight = mainLayout.height
-        let transHeight = hasTranslation
-            ? makeTextLayout(text: trimmedTrans, fontSize: transFontSize, weight: .medium, color: .white, maxWidth: maxWidth, maxLines: 0).height
-            : 0
-        let nextHeight = showNextLine
-            ? makeTextLayout(text: trimmedNext, fontSize: nextFontSize, weight: .semibold, color: .white, maxWidth: maxWidth, maxLines: 1).height
-            : 0
+        let mainBlock = makeBlock(mainText, fontSize: mainFontSize, weight: .bold, color: .white, maxWidth: maxWidth, maxLineCount: 0)
+        let transBlock: MeasuredTextBlock? = hasTranslation
+            ? makeBlock(trimmedTrans, fontSize: transFontSize, weight: .medium, color: UIColor.white.withAlphaComponent(0.72), maxWidth: maxWidth, maxLineCount: 0)
+            : nil
+        let nextBlock: MeasuredTextBlock? = showNextLine
+            ? makeBlock(trimmedNext, fontSize: nextFontSize, weight: .semibold, color: UIColor.white.withAlphaComponent(0.28), maxWidth: maxWidth, maxLineCount: 1)
+            : nil
+
+        let mainHeight = mainBlock.size.height
+        let transHeight = transBlock?.size.height ?? 0
+        let nextHeight = nextBlock?.size.height ?? 0
 
         let totalHeight = mainHeight
             + (hasTranslation ? gapMainToTrans + transHeight : 0)
@@ -442,8 +568,9 @@ enum LyricSampleBufferFactory {
             transFontSize: transFontSize,
             nextFont: nextFont,
             nextFontSize: nextFontSize,
-            mainLayoutManager: mainLayout.layoutManager,
-            mainTextContainer: mainLayout.container,
+            mainBlock: mainBlock,
+            transBlock: transBlock,
+            nextBlock: nextBlock,
             mainHeight: mainHeight,
             transHeight: transHeight,
             nextHeight: nextHeight,

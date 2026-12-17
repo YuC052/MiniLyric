@@ -129,8 +129,8 @@ struct ContentView: View {
             .opacity(0.01)
             .allowsHitTesting(false)
         )
-        .onChange(of: lyricManager.lines) { newLines in
-            pipRenderer.setLyrics(newLines)
+        .onChange(of: lyricManager.lyricsRevision) { _ in
+            pipRenderer.setLyrics(lyricManager.lines)
         }
         .onChange(of: lyricManager.trackTitle) { _ in
             pipRenderer.updateArtwork(

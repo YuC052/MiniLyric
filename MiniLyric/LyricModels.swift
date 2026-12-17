@@ -208,7 +208,7 @@ enum LRCUtility {
         return lines
     }
 
-    static func attachTranslations(to lines: inout [LyricLine], from translationLRC: String, tolerance: TimeInterval = 0.6) {
+    static func attachTranslations(to lines: inout [LyricLine], from translationLRC: String, tolerance: TimeInterval = 0.8) {
         let translationLines = parseLRC(translationLRC).filter {
             let trimmed = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
             return !trimmed.isEmpty && !trimmed.hasPrefix("//")
@@ -223,7 +223,7 @@ enum LRCUtility {
         }
     }
 
-    static func mergeTranslations(from source: [LyricLine], to target: inout [LyricLine], tolerance: TimeInterval = 0.6) {
+    static func mergeTranslations(from source: [LyricLine], to target: inout [LyricLine], tolerance: TimeInterval = 0.8) {
         let translated = source.filter { !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !translated.isEmpty else { return }
         for index in target.indices where (target[index].translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

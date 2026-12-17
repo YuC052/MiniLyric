@@ -22,7 +22,10 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     private var lastSyncedPlaybackTime: TimeInterval = 0
     private var lastSyncWallTime: CFTimeInterval = 0
     private var lastActiveLineIndex: Int?
+    private var previousLine: LyricLine?
     private var transitionStartWallTime: CFTimeInterval = 0
+    private var transitionDuration: CFTimeInterval = 0.38
+    private var isSequentialAdvance: Bool = true
 
     private var pipRetryCount: Int = 0
     private var retryWorkItem: DispatchWorkItem?
@@ -78,6 +81,13 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     }
 
     func setLyrics(_ newLines: [LyricLine]) {
+        if newLines.isEmpty {
+            previousLine = nil
+            lastActiveLineIndex = nil
+            transitionStartWallTime = 0
+            transitionDuration = 0.38
+            isSequentialAdvance = true
+        }
         lines = newLines
         renderCurrentFrame()
     }
@@ -182,7 +192,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         guard pipController?.isPictureInPictureActive == true, player.playbackState == .playing else { return }
         if renderTimer != nil { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(50), leeway: .milliseconds(5))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(2))
         timer.setEventHandler { [weak self] in
             self?.tick()
         }
@@ -239,11 +249,34 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         }
         guard let layer = displayLayer else { return }
 
+        let now = CACurrentMediaTime()
         let time = currentPlaybackTime()
         let activeIndex = lines.lastIndex(where: { $0.startTime <= time })
+
         if activeIndex != lastActiveLineIndex {
+            let oldIndex = lastActiveLineIndex
+            if let oldIndex = oldIndex, oldIndex >= 0, oldIndex < lines.count {
+                previousLine = lines[oldIndex]
+            } else {
+                previousLine = nil
+            }
+            if let oldIndex = oldIndex, let newIndex = activeIndex, newIndex == oldIndex + 1 {
+                isSequentialAdvance = true
+                transitionDuration = 0.38
+            } else {
+                isSequentialAdvance = false
+                transitionDuration = 0.25
+            }
             lastActiveLineIndex = activeIndex
-            transitionStartWallTime = CACurrentMediaTime()
+            transitionStartWallTime = now
+        }
+
+        let elapsed = now - transitionStartWallTime
+        let rawT: CGFloat
+        if transitionDuration > 0 {
+            rawT = min(max(CGFloat(elapsed / transitionDuration), 0.0), 1.0)
+        } else {
+            rawT = 1.0
         }
 
         let currentLine: LyricLine? = activeIndex.map { lines[$0] }
@@ -254,16 +287,15 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
             nextLine = lines.first
         }
         let progress = currentLine.map { progressFor(line: $0, at: time) } ?? 0
-        let elapsed = CACurrentMediaTime() - transitionStartWallTime
-        let transitionT = min(max(elapsed / 0.25, 0), 1)
-        let eased = CGFloat(1.0 - pow(1.0 - transitionT, 3.0))
 
         guard let sampleBuffer = LyricSampleBufferFactory.makeSampleBuffer(
             currentLine: currentLine,
             nextLine: nextLine,
             progress: progress,
             translation: currentLine?.translation,
-            transition: eased,
+            previousLine: previousLine,
+            rawT: rawT,
+            isSequentialAdvance: isSequentialAdvance,
             background: artworkBackground
         ) else { return }
 

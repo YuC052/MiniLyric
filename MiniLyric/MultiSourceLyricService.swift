@@ -25,15 +25,15 @@ final class MultiSourceLyricService {
 
     func fetchLyrics(title: String, artist: String, album: String, duration: TimeInterval, onUpdate: @escaping (LyricFetchResult) -> Void) {
         let cleanTitle = TrackQueryNormalizer.cleanTitle(title)
-        let key = "\(artist.lowercased())|\(title.lowercased())"
+        let key = "v2.7_\(artist.lowercased())|\(title.lowercased())"
 
         if let cached = memoryCache[key] {
-            DispatchQueue.main.async { onUpdate(cached) }
+            deliverCached(cached, key: key, onUpdate: onUpdate)
             return
         }
         if let disk = loadDiskCache(key: key) {
             memoryCache[key] = disk
-            DispatchQueue.main.async { onUpdate(disk) }
+            deliverCached(disk, key: key, onUpdate: onUpdate)
             return
         }
 
@@ -91,6 +91,24 @@ final class MultiSourceLyricService {
             !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }.count
         return Double(translatedCount) / Double(textLines.count)
+    }
+
+    private func deliverCached(_ cached: LyricFetchResult, key: String, onUpdate: @escaping (LyricFetchResult) -> Void) {
+        let combinedText = cached.lines.map { $0.text }.joined(separator: " ")
+        let isChinese = LyricLanguageDetector.isChinese(combinedText)
+        let coverage = isChinese ? 0 : translationCoverage(lines: cached.lines)
+        if cached.lines.isEmpty || isChinese || coverage >= 0.3 {
+            DispatchQueue.main.async { onUpdate(cached) }
+            return
+        }
+        let base = LyricFetchResult(
+            lines: cached.lines,
+            source: cached.source.replacingOccurrences(of: "+AutoTrans", with: ""),
+            isWordByWord: cached.isWordByWord,
+            hasTranslation: cached.hasTranslation,
+            translationSource: .none
+        )
+        finalize(result: base, key: key, onUpdate: onUpdate)
     }
 
     private func finalize(result: LyricFetchResult, key: String, onUpdate: @escaping (LyricFetchResult) -> Void) {
@@ -350,7 +368,7 @@ final class MultiSourceLyricService {
     }
 
     private func decodeQQText(_ raw: String) -> String {
-        let compact = raw.components(separatedBy: .newlines).joined()
+        let compact = raw.components(separatedBy: .whitespacesAndNewlines).joined()
         if let data = Data(base64Encoded: compact, options: .ignoreUnknownCharacters), let decoded = String(data: data, encoding: .utf8) {
             return Self.decodeHTMLEntities(decoded)
         }
