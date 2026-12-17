@@ -14,6 +14,12 @@ struct LyricLine: Equatable, Codable {
     let words: [LyricWord]?
 }
 
+enum TranslationSource: String, Codable {
+    case human
+    case machine
+    case none
+}
+
 enum LyricLanguageDetector {
     static func kanaCount(_ text: String) -> Int {
         var count = 0
@@ -127,10 +133,10 @@ enum TrackQueryNormalizer {
         value += similarity(candidateArtist, targetArtist) * 1.0
         if wantedDuration > 0, let candidateDuration = duration, candidateDuration > 0 {
             let diff = abs(candidateDuration - wantedDuration)
-            if diff <= 5.0 {
+            if diff <= 6.0 {
                 value += 1.5 - diff * 0.1
             } else {
-                value += max(0.0, 0.8 - (diff - 5.0) / 20.0)
+                value += max(0.0, 0.8 - (diff - 6.0) / 20.0)
             }
         }
         return value
@@ -202,8 +208,11 @@ enum LRCUtility {
         return lines
     }
 
-    static func attachTranslations(to lines: inout [LyricLine], from translationLRC: String, tolerance: TimeInterval = 0.5) {
-        let translationLines = parseLRC(translationLRC).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    static func attachTranslations(to lines: inout [LyricLine], from translationLRC: String, tolerance: TimeInterval = 0.6) {
+        let translationLines = parseLRC(translationLRC).filter {
+            let trimmed = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && !trimmed.hasPrefix("//")
+        }
         guard !translationLines.isEmpty else { return }
         for index in lines.indices where lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines).count > 0 {
             let targetTime = lines[index].startTime
@@ -214,7 +223,7 @@ enum LRCUtility {
         }
     }
 
-    static func mergeTranslations(from source: [LyricLine], to target: inout [LyricLine], tolerance: TimeInterval = 0.5) {
+    static func mergeTranslations(from source: [LyricLine], to target: inout [LyricLine], tolerance: TimeInterval = 0.6) {
         let translated = source.filter { !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !translated.isEmpty else { return }
         for index in target.indices where (target[index].translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

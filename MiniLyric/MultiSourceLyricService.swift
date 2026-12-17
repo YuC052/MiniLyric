@@ -5,6 +5,7 @@ struct LyricFetchResult {
     let source: String
     let isWordByWord: Bool
     let hasTranslation: Bool
+    var translationSource: TranslationSource = .none
 }
 
 final class MultiSourceLyricService {
@@ -15,6 +16,7 @@ final class MultiSourceLyricService {
         let source: String
         let isWordByWord: Bool
         let hasTranslation: Bool
+        let translationSource: TranslationSource?
     }
 
     private var memoryCache: [String: LyricFetchResult] = [:]
@@ -40,7 +42,8 @@ final class MultiSourceLyricService {
             if let netease = netease {
                 let combinedText = netease.lines.map { $0.text }.joined(separator: " ")
                 let isChinese = LyricLanguageDetector.isChinese(combinedText)
-                if isChinese || netease.hasTranslation {
+                let coverage = isChinese ? 0 : self.translationCoverage(lines: netease.lines)
+                if isChinese || coverage >= 0.3 {
                     self.finalize(result: netease, key: key, onUpdate: onUpdate)
                     return
                 }
@@ -81,6 +84,15 @@ final class MultiSourceLyricService {
 
     // MARK: - Finalize, language detection, translation fallback & cache
 
+    private func translationCoverage(lines: [LyricLine]) -> Double {
+        let textLines = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !textLines.isEmpty else { return 0 }
+        let translatedCount = textLines.filter {
+            !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.count
+        return Double(translatedCount) / Double(textLines.count)
+    }
+
     private func finalize(result: LyricFetchResult, key: String, onUpdate: @escaping (LyricFetchResult) -> Void) {
         var lines = result.lines
         let combinedText = lines.map { $0.text }.joined(separator: " ")
@@ -90,12 +102,20 @@ final class MultiSourceLyricService {
                 lines[index].translation = nil
             }
         }
+        let coverage = isChinese ? 0 : translationCoverage(lines: lines)
+        let hasHumanTranslation = coverage >= 0.3
         let hasTranslation = lines.contains { !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let isWordByWord = lines.contains { ($0.words?.isEmpty == false) }
-        let resolved = LyricFetchResult(lines: lines, source: result.source, isWordByWord: isWordByWord, hasTranslation: hasTranslation)
-        let needsFallback = !isChinese && !hasTranslation && !lines.isEmpty
+        var resolved = LyricFetchResult(
+            lines: lines,
+            source: result.source,
+            isWordByWord: isWordByWord,
+            hasTranslation: hasTranslation,
+            translationSource: hasHumanTranslation ? .human : .none
+        )
+        let needsFallback = !isChinese && !hasHumanTranslation && !lines.isEmpty
 
-        print("[PiP-V2.5] source=\(resolved.source) wordByWord=\(resolved.isWordByWord) hasTranslation=\(resolved.hasTranslation)")
+        print("[PiP-V2.5] source=\(resolved.source) wordByWord=\(resolved.isWordByWord) translationSource=\(resolved.translationSource.rawValue) coverage=\(String(format: "%.2f", coverage))")
         print("[PiP-V2.5] isChinese=\(isChinese) fallbackTranslation=\(needsFallback)")
 
         saveDiskCache(resolved, key: key)
@@ -106,7 +126,13 @@ final class MultiSourceLyricService {
         translateLines(lines) { [weak self] translatedLines in
             guard let self = self else { return }
             let updatedHasTranslation = translatedLines.contains { !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            let updated = LyricFetchResult(lines: translatedLines, source: resolved.source + "+AutoTrans", isWordByWord: resolved.isWordByWord, hasTranslation: updatedHasTranslation)
+            let updated = LyricFetchResult(
+                lines: translatedLines,
+                source: resolved.source + "+AutoTrans",
+                isWordByWord: resolved.isWordByWord,
+                hasTranslation: updatedHasTranslation,
+                translationSource: updatedHasTranslation ? .machine : .none
+            )
             self.saveDiskCache(updated, key: key)
             self.memoryCache[key] = updated
             DispatchQueue.main.async { onUpdate(updated) }
@@ -116,54 +142,111 @@ final class MultiSourceLyricService {
     // MARK: - NetEase
 
     private func fetchNetEase(title: String, artist: String, duration: TimeInterval, completion: @escaping (LyricFetchResult?) -> Void) {
-        let query = [title, artist].filter { !$0.isEmpty }.joined(separator: " ")
-        var components = URLComponents(string: "https://music.163.com/api/search/get/web")
-        components?.queryItems = [
+        let cleanTitle = TrackQueryNormalizer.cleanTitle(title)
+        let cleanArtist = TrackQueryNormalizer.cleanTitle(artist)
+        let firstQuery = [cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " ")
+
+        searchNetEase(query: firstQuery) { [weak self] songs in
+            guard let self = self else { return }
+            if songs.isEmpty && !cleanTitle.isEmpty && firstQuery != cleanTitle {
+                self.searchNetEase(query: cleanTitle) { fallbackSongs in
+                    self.selectNetEaseSong(songs: fallbackSongs, title: cleanTitle, artist: cleanArtist, duration: duration, completion: completion)
+                }
+            } else {
+                self.selectNetEaseSong(songs: songs, title: cleanTitle, artist: cleanArtist, duration: duration, completion: completion)
+            }
+        }
+    }
+
+    private func searchNetEase(query: String, completion: @escaping ([[String: Any]]) -> Void) {
+        var components = URLComponents()
+        components.queryItems = [
             URLQueryItem(name: "s", value: query),
             URLQueryItem(name: "type", value: "1"),
-            URLQueryItem(name: "limit", value: "5")
+            URLQueryItem(name: "limit", value: "8"),
+            URLQueryItem(name: "offset", value: "0")
         ]
-        guard let url = components?.url else { completion(nil); return }
-
-        requestJSON(url: url, headers: ["User-Agent": userAgent, "Referer": "https://music.163.com/"]) { [weak self] json, _ in
-            guard let self = self,
-                  let root = json as? [String: Any],
-                  let result = root["result"] as? [String: Any],
-                  let songs = result["songs"] as? [[String: Any]],
-                  !songs.isEmpty else {
-                completion(nil)
+        let body = components.percentEncodedQuery ?? ""
+        let headers = [
+            "User-Agent": userAgent,
+            "Referer": "https://music.163.com/",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Cookie": "appver=1.5.0.75771;"
+        ]
+        guard let postURL = URL(string: "https://music.163.com/api/cloudsearch/pc") else {
+            completion([])
+            return
+        }
+        requestJSON(url: postURL, headers: headers, method: "POST", body: body) { [weak self] json, _ in
+            guard let self = self else { return }
+            let songs = self.extractNetEaseSongs(from: json)
+            if !songs.isEmpty {
+                completion(songs)
                 return
             }
-
-            var bestID: Int64?
-            var bestScore = -Double.greatestFiniteMagnitude
-            for song in songs {
-                guard let songID = self.asInt64(song["id"]) else { continue }
-                let name = song["name"] as? String ?? ""
-                let artists = (song["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: " ")
-                let durationMs = self.asDouble(song["dt"]) ?? self.asDouble(song["duration"]) ?? 0
-                var candidateDuration: TimeInterval? = nil
-                if durationMs > 0 {
-                    candidateDuration = durationMs > 100 ? durationMs / 1000.0 : durationMs
-                }
-                let score = TrackQueryNormalizer.score(title: name, artist: artists, duration: candidateDuration, wantedTitle: title, wantedArtist: artist, wantedDuration: duration)
-                if score > bestScore {
-                    bestScore = score
-                    bestID = songID
-                }
+            var getComponents = URLComponents(string: "https://music.163.com/api/search/get/web")
+            getComponents?.queryItems = [
+                URLQueryItem(name: "s", value: query),
+                URLQueryItem(name: "type", value: "1"),
+                URLQueryItem(name: "limit", value: "8")
+            ]
+            guard let getURL = getComponents?.url else {
+                completion([])
+                return
             }
-            guard let selectedID = bestID else { completion(nil); return }
-            self.fetchNetEaseLyric(songID: selectedID, completion: completion)
+            self.requestJSON(url: getURL, headers: headers, method: "GET", body: nil) { fallbackJSON, _ in
+                completion(self.extractNetEaseSongs(from: fallbackJSON))
+            }
         }
+    }
+
+    private func extractNetEaseSongs(from json: Any?) -> [[String: Any]] {
+        if let root = json as? [String: Any],
+           let result = root["result"] as? [String: Any],
+           let songs = result["songs"] as? [[String: Any]] {
+            return songs
+        }
+        return []
+    }
+
+    private func selectNetEaseSong(songs: [[String: Any]], title: String, artist: String, duration: TimeInterval, completion: @escaping (LyricFetchResult?) -> Void) {
+        guard !songs.isEmpty else {
+            completion(nil)
+            return
+        }
+        var bestID: Int64?
+        var bestScore = -Double.greatestFiniteMagnitude
+        for song in songs {
+            guard let songID = asInt64(song["id"]) else { continue }
+            let name = song["name"] as? String ?? ""
+            let artistList = (song["artists"] as? [[String: Any]]) ?? (song["ar"] as? [[String: Any]]) ?? []
+            let artists = artistList.compactMap { $0["name"] as? String }.joined(separator: " ")
+            let durationMs = asDouble(song["dt"]) ?? asDouble(song["duration"]) ?? 0
+            var candidateDuration: TimeInterval? = nil
+            if durationMs > 0 {
+                candidateDuration = durationMs > 100 ? durationMs / 1000.0 : durationMs
+            }
+            let score = TrackQueryNormalizer.score(title: name, artist: artists, duration: candidateDuration, wantedTitle: title, wantedArtist: artist, wantedDuration: duration)
+            if score > bestScore {
+                bestScore = score
+                bestID = songID
+            }
+        }
+        guard let selectedID = bestID else {
+            completion(nil)
+            return
+        }
+        fetchNetEaseLyric(songID: selectedID, completion: completion)
     }
 
     private func fetchNetEaseLyric(songID: Int64, completion: @escaping (LyricFetchResult?) -> Void) {
         var components = URLComponents(string: "https://music.163.com/api/song/lyric")
         components?.queryItems = [
             URLQueryItem(name: "id", value: String(songID)),
-            URLQueryItem(name: "lv", value: "1"),
-            URLQueryItem(name: "tv", value: "1"),
-            URLQueryItem(name: "yv", value: "1"),
+            URLQueryItem(name: "lv", value: "-1"),
+            URLQueryItem(name: "tv", value: "-1"),
+            URLQueryItem(name: "yv", value: "-1"),
+            URLQueryItem(name: "rv", value: "-1"),
             URLQueryItem(name: "os", value: "pc")
         ]
         guard let url = components?.url else { completion(nil); return }
@@ -252,7 +335,7 @@ final class MultiSourceLyricService {
         ]
         guard let url = components?.url else { completion(nil); return }
 
-        requestJSON(url: url, headers: ["User-Agent": userAgent, "Referer": "https://y.qq.com/portal/player.html"]) { [weak self] json, _ in
+        requestJSON(url: url, headers: ["User-Agent": userAgent, "Referer": "https://y.qq.com/"]) { [weak self] json, _ in
             guard let self = self, let root = json as? [String: Any] else { completion(nil); return }
             let lyricText = self.decodeQQText(root["lyric"] as? String ?? "")
             let transText = self.decodeQQText(root["trans"] as? String ?? "")
@@ -267,7 +350,8 @@ final class MultiSourceLyricService {
     }
 
     private func decodeQQText(_ raw: String) -> String {
-        if let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters), let decoded = String(data: data, encoding: .utf8) {
+        let compact = raw.components(separatedBy: .newlines).joined()
+        if let data = Data(base64Encoded: compact, options: .ignoreUnknownCharacters), let decoded = String(data: data, encoding: .utf8) {
             return Self.decodeHTMLEntities(decoded)
         }
         return Self.decodeHTMLEntities(raw)
@@ -283,6 +367,9 @@ final class MultiSourceLyricService {
             ("&lt;", "<"),
             ("&gt;", ">"),
             ("&nbsp;", " "),
+            ("&#10;", "\n"),
+            ("&#x0A;", "\n"),
+            ("&#xA;", "\n"),
             ("&amp;", "&")
         ]
         for (entity, value) in replacements {
@@ -484,12 +571,24 @@ final class MultiSourceLyricService {
     private func loadDiskCache(key: String) -> LyricFetchResult? {
         guard let url = cacheFileURL(key: key), let data = try? Data(contentsOf: url),
               let cached = try? JSONDecoder().decode(CachedLyrics.self, from: data) else { return nil }
-        return LyricFetchResult(lines: cached.lines, source: cached.source, isWordByWord: cached.isWordByWord, hasTranslation: cached.hasTranslation)
+        return LyricFetchResult(
+            lines: cached.lines,
+            source: cached.source,
+            isWordByWord: cached.isWordByWord,
+            hasTranslation: cached.hasTranslation,
+            translationSource: cached.translationSource ?? .none
+        )
     }
 
     private func saveDiskCache(_ result: LyricFetchResult, key: String) {
         guard let url = cacheFileURL(key: key) else { return }
-        let payload = CachedLyrics(lines: result.lines, source: result.source, isWordByWord: result.isWordByWord, hasTranslation: result.hasTranslation)
+        let payload = CachedLyrics(
+            lines: result.lines,
+            source: result.source,
+            isWordByWord: result.isWordByWord,
+            hasTranslation: result.hasTranslation,
+            translationSource: result.translationSource
+        )
         if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: url, options: .atomic)
         }
@@ -497,10 +596,20 @@ final class MultiSourceLyricService {
 
     // MARK: - Networking helpers
 
-    private func requestJSON(url: URL, headers: [String: String], timeout: TimeInterval = 4, completion: @escaping (Any?, Error?) -> Void) {
+    private func requestJSON(
+        url: URL,
+        headers: [String: String],
+        method: String = "GET",
+        body: String? = nil,
+        timeout: TimeInterval = 4,
+        completion: @escaping (Any?, Error?) -> Void
+    ) {
         var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+        request.httpMethod = method
         request.timeoutInterval = timeout
+        if let body = body {
+            request.httpBody = body.data(using: .utf8)
+        }
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }

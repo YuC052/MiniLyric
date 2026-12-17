@@ -51,17 +51,23 @@ struct ContentView: View {
                 Text(lyricManager.currentLyric)
                     .font(.headline)
                     .multilineTextAlignment(.center)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let translation = lyricManager.currentTranslation, !translation.isEmpty {
                     Text(translation)
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if !lyricManager.nextLyric.isEmpty {
                     Text(lyricManager.nextLyric)
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding()

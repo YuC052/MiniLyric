@@ -107,8 +107,19 @@ final class LyricManager: ObservableObject {
 
         lines = result.lines
         let wordHint = result.isWordByWord ? "逐字" : "逐行"
-        let transHint = result.hasTranslation ? "含翻译" : "无翻译"
-        statusMessage = "\(result.source) · \(wordHint) · \(result.lines.count) 行 · \(transHint)"
+        let transHint: String
+        switch result.translationSource {
+        case .human:
+            transHint = "人工翻译"
+        case .machine:
+            transHint = "机翻兜底"
+        case .none:
+            transHint = "无翻译"
+        }
+        let displaySource = result.source
+            .replacingOccurrences(of: "NetEase-YRC", with: "网易云")
+            .replacingOccurrences(of: "NetEase-LRC", with: "网易云")
+        statusMessage = "\(displaySource) · \(wordHint) · \(result.lines.count) 行 · \(transHint)"
         updateDisplay(at: player.currentPlaybackTime)
     }
 

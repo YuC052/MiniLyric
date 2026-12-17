@@ -4,6 +4,34 @@ import CoreMedia
 import CoreVideo
 import CoreImage
 
+struct LyricLayoutResult {
+    let mainText: String
+    let translation: String?
+    let nextText: String?
+    let canvasSize: CGSize
+    let horizontalPadding: CGFloat
+    let verticalPadding: CGFloat
+    let maxWidth: CGFloat
+    let maxContentHeight: CGFloat
+    let mainFont: UIFont
+    let mainFontSize: CGFloat
+    let transFont: UIFont
+    let transFontSize: CGFloat
+    let nextFont: UIFont
+    let nextFontSize: CGFloat
+    let mainLayoutManager: NSLayoutManager
+    let mainTextContainer: NSTextContainer
+    let mainHeight: CGFloat
+    let transHeight: CGFloat
+    let nextHeight: CGFloat
+    let mainOriginY: CGFloat
+    let transOriginY: CGFloat
+    let nextOriginY: CGFloat
+    let totalHeight: CGFloat
+    let showNextLine: Bool
+    let hasTranslation: Bool
+}
+
 enum LyricSampleBufferFactory {
     static let canvasWidth = 680
     static let canvasHeight = 240
@@ -87,11 +115,6 @@ enum LyricSampleBufferFactory {
             }
         }
 
-        let margin: CGFloat = 28
-        let contentWidth = CGFloat(width) - margin * 2
-        let topY: CGFloat = 22
-        let mainMaxHeight: CGFloat = 92
-
         let trimmedCurrent = currentLine?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let nextTextRaw = nextLine?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let displayText: String
@@ -103,35 +126,17 @@ enum LyricSampleBufferFactory {
             displayText = "MiniLyric 渲染正常 · 等待歌词..."
         }
 
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .left
-        paragraph.lineBreakMode = .byWordWrapping
-        paragraph.lineSpacing = 2
+        let trimmedTranslation = translation?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayTranslation: String? = trimmedTranslation.isEmpty ? nil : trimmedTranslation
+        let displayNext: String? = nextTextRaw.isEmpty ? nil : nextTextRaw
 
-        func makeLayoutManager(text: String, color: UIColor) -> (NSTextStorage, NSLayoutManager, NSTextContainer) {
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 32, weight: .bold),
-                .foregroundColor: color,
-                .paragraphStyle: paragraph
-            ]
-            let storage = NSTextStorage(attributedString: NSAttributedString(string: text, attributes: attributes))
-            let layoutManager = NSLayoutManager()
-            let container = NSTextContainer(size: CGSize(width: contentWidth, height: mainMaxHeight))
-            container.lineFragmentPadding = 0
-            container.maximumNumberOfLines = 2
-            container.lineBreakMode = .byWordWrapping
-            layoutManager.addTextContainer(container)
-            storage.addLayoutManager(layoutManager)
-            return (storage, layoutManager, container)
-        }
+        let layout = computeAdaptiveLayout(
+            mainText: displayText,
+            translation: displayTranslation,
+            nextText: displayNext,
+            canvasSize: CGSize(width: width, height: height)
+        )
 
-        let dimLayout = makeLayoutManager(text: displayText, color: UIColor.white.withAlphaComponent(0.35))
-        let brightLayout = makeLayoutManager(text: displayText, color: UIColor.white)
-        let dimLM = dimLayout.1
-        let brightLM = brightLayout.1
-        let dimContainer = dimLayout.2
-
-        let origin = CGPoint(x: margin, y: topY)
         let clampedProgress = min(max(progress, 0.0), 1.0)
         let clampedTransition = min(max(transition, 0.0), 1.0)
 
@@ -139,19 +144,32 @@ enum LyricSampleBufferFactory {
         context.translateBy(x: 0, y: (1.0 - clampedTransition) * 14.0)
         context.setAlpha(0.2 + 0.8 * clampedTransition)
 
-        let fullGlyphRange = dimLM.glyphRange(for: dimContainer)
-        if fullGlyphRange.length > 0 {
-            dimLM.drawGlyphs(forGlyphRange: fullGlyphRange, at: origin)
-        }
+        let origin = CGPoint(x: layout.horizontalPadding, y: layout.mainOriginY)
+        let brightLM = layout.mainLayoutManager
+        brightLM.ensureLayout(for: layout.mainTextContainer)
+        let fullGlyphRange = brightLM.glyphRange(for: layout.mainTextContainer)
+
+        let dimLayout = makeTextLayout(
+            text: displayText,
+            fontSize: layout.mainFontSize,
+            weight: .bold,
+            color: UIColor.white.withAlphaComponent(0.35),
+            maxWidth: layout.maxWidth,
+            maxLines: 0
+        )
+        let dimLM = dimLayout.layoutManager
+        let dimContainer = dimLayout.container
         dimLM.ensureLayout(for: dimContainer)
-        let usedRect = dimLM.usedRect(for: dimContainer)
+        if fullGlyphRange.length > 0 {
+            dimLM.drawGlyphs(forGlyphRange: dimLM.glyphRange(for: dimContainer), at: origin)
+        }
 
         let utf16Length = (displayText as NSString).length
         let sweepChars = Double(utf16Length) * clampedProgress
 
         if fullGlyphRange.length > 0 {
-            dimLM.enumerateLineFragments(forGlyphRange: fullGlyphRange) { _, lineUsedRect, _, glyphRange, _ in
-                let charRange = dimLM.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+            brightLM.enumerateLineFragments(forGlyphRange: fullGlyphRange) { _, lineUsedRect, _, glyphRange, _ in
+                let charRange = brightLM.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
                 let lineStartChar = charRange.location
                 let lineEndChar = charRange.location + charRange.length
                 let lineRect = lineUsedRect.offsetBy(dx: origin.x, dy: origin.y)
@@ -198,38 +216,48 @@ enum LyricSampleBufferFactory {
             }
         }
 
-        if let translationText = translation?.trimmingCharacters(in: .whitespacesAndNewlines), !translationText.isEmpty {
-            let translationY = origin.y + usedRect.height + 8
-            let translationParagraph = NSMutableParagraphStyle()
-            translationParagraph.alignment = .left
-            translationParagraph.lineBreakMode = .byTruncatingTail
-            let translationAttributes: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 20, weight: .medium),
+        if let translationText = displayTranslation {
+            let transParagraph = NSMutableParagraphStyle()
+            transParagraph.alignment = .left
+            transParagraph.lineBreakMode = .byWordWrapping
+            transParagraph.lineSpacing = 2
+            let transAttributes: [NSAttributedString.Key: Any] = [
+                .font: layout.transFont,
                 .foregroundColor: UIColor.white.withAlphaComponent(0.72),
-                .paragraphStyle: translationParagraph
+                .paragraphStyle: transParagraph
             ]
-            (translationText as NSString).draw(
-                in: CGRect(x: margin, y: translationY, width: contentWidth, height: 28),
-                withAttributes: translationAttributes
+            let transRect = CGRect(
+                x: layout.horizontalPadding,
+                y: layout.transOriginY,
+                width: layout.maxWidth,
+                height: layout.transHeight + 2
+            )
+            NSAttributedString(string: translationText, attributes: transAttributes).draw(
+                with: transRect,
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                context: nil
             )
         }
 
-        context.restoreGState()
-
-        if !nextTextRaw.isEmpty {
+        if layout.showNextLine, let nextText = displayNext {
             let nextParagraph = NSMutableParagraphStyle()
             nextParagraph.alignment = .left
             nextParagraph.lineBreakMode = .byTruncatingTail
             let nextAttributes: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 22, weight: .semibold),
+                .font: layout.nextFont,
                 .foregroundColor: UIColor.white.withAlphaComponent(0.24),
                 .paragraphStyle: nextParagraph
             ]
-            (nextTextRaw as NSString).draw(
-                in: CGRect(x: margin, y: CGFloat(height) - 38, width: contentWidth, height: 28),
-                withAttributes: nextAttributes
+            let nextRect = CGRect(
+                x: layout.horizontalPadding,
+                y: layout.nextOriginY,
+                width: layout.maxWidth,
+                height: layout.nextHeight + 2
             )
+            (nextText as NSString).draw(in: nextRect, withAttributes: nextAttributes)
         }
+
+        context.restoreGState()
 
         var formatDesc: CMVideoFormatDescription?
         let descStatus = CMVideoFormatDescriptionCreateForImageBuffer(
@@ -267,6 +295,165 @@ enum LyricSampleBufferFactory {
         }
 
         return sb
+    }
+
+    static func makeTextLayout(
+        text: String,
+        fontSize: CGFloat,
+        weight: UIFont.Weight,
+        color: UIColor,
+        maxWidth: CGFloat,
+        maxLines: Int
+    ) -> (storage: NSTextStorage, layoutManager: NSLayoutManager, container: NSTextContainer, height: CGFloat) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .left
+        paragraph.lineBreakMode = maxLines == 1 ? .byTruncatingTail : .byWordWrapping
+        paragraph.lineSpacing = 2
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: fontSize, weight: weight),
+            .foregroundColor: color,
+            .paragraphStyle: paragraph
+        ]
+        let storage = NSTextStorage(attributedString: NSAttributedString(string: text, attributes: attributes))
+        let layoutManager = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        if maxLines > 0 {
+            container.maximumNumberOfLines = maxLines
+            container.lineBreakMode = .byTruncatingTail
+        } else {
+            container.maximumNumberOfLines = 0
+            container.lineBreakMode = .byWordWrapping
+        }
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: container)
+        let usedRect = layoutManager.usedRect(for: container)
+        return (storage, layoutManager, container, ceil(usedRect.height))
+    }
+
+    static func computeAdaptiveLayout(
+        mainText: String,
+        translation: String?,
+        nextText: String?,
+        canvasSize: CGSize = CGSize(width: canvasWidth, height: canvasHeight)
+    ) -> LyricLayoutResult {
+        let horizontalPadding: CGFloat = 26
+        let verticalPadding: CGFloat = 16
+        let maxWidth = max(1, canvasSize.width - horizontalPadding * 2)
+        let maxContentHeight = max(1, canvasSize.height - verticalPadding * 2)
+
+        let trimmedTrans = translation?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasTranslation = !trimmedTrans.isEmpty
+        let trimmedNext = nextText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var showNextLine = !trimmedNext.isEmpty
+
+        func mainHeightForSize(_ size: CGFloat) -> CGFloat {
+            return makeTextLayout(text: mainText, fontSize: size, weight: .bold, color: .white, maxWidth: maxWidth, maxLines: 0).height
+        }
+        func transHeightForMainSize(_ size: CGFloat) -> CGFloat {
+            guard hasTranslation else { return 0 }
+            let transSize = max(12, (size * 0.62).rounded())
+            return makeTextLayout(text: trimmedTrans, fontSize: transSize, weight: .medium, color: .white, maxWidth: maxWidth, maxLines: 0).height
+        }
+        func nextHeightForMainSize(_ size: CGFloat) -> CGFloat {
+            guard showNextLine else { return 0 }
+            let nextSize = max(12, (size * 0.54).rounded())
+            return makeTextLayout(text: trimmedNext, fontSize: nextSize, weight: .semibold, color: .white, maxWidth: maxWidth, maxLines: 1).height
+        }
+        func totalHeightForMainSize(_ size: CGFloat) -> CGFloat {
+            let mainHeight = mainHeightForSize(size)
+            let transHeight = transHeightForMainSize(size)
+            let nextHeight = nextHeightForMainSize(size)
+            let gapMainToTrans = max(6, (size * 0.18).rounded())
+            let gapToNext = max(12, (size * 0.36).rounded())
+            return mainHeight
+                + (hasTranslation ? gapMainToTrans + transHeight : 0)
+                + (showNextLine ? gapToNext + nextHeight : 0)
+        }
+
+        var chosenSize: CGFloat = 48
+        var found = false
+        var candidate: CGFloat = 48
+        while candidate >= 32 {
+            if totalHeightForMainSize(candidate) <= maxContentHeight {
+                chosenSize = candidate
+                found = true
+                break
+            }
+            candidate -= 2
+        }
+
+        if !found {
+            showNextLine = false
+            candidate = 36
+            while candidate >= 18 {
+                if totalHeightForMainSize(candidate) <= maxContentHeight {
+                    chosenSize = candidate
+                    found = true
+                    break
+                }
+                candidate -= 2
+            }
+            if !found {
+                chosenSize = 18
+            }
+        }
+
+        let mainFontSize = chosenSize
+        let transFontSize = max(12, (mainFontSize * 0.62).rounded())
+        let nextFontSize = max(12, (mainFontSize * 0.54).rounded())
+        let mainFont = UIFont.systemFont(ofSize: mainFontSize, weight: .bold)
+        let transFont = UIFont.systemFont(ofSize: transFontSize, weight: .medium)
+        let nextFont = UIFont.systemFont(ofSize: nextFontSize, weight: .semibold)
+        let gapMainToTrans = max(6, (mainFontSize * 0.18).rounded())
+        let gapToNext = max(12, (mainFontSize * 0.36).rounded())
+
+        let mainLayout = makeTextLayout(text: mainText, fontSize: mainFontSize, weight: .bold, color: .white, maxWidth: maxWidth, maxLines: 0)
+        let mainHeight = mainLayout.height
+        let transHeight = hasTranslation
+            ? makeTextLayout(text: trimmedTrans, fontSize: transFontSize, weight: .medium, color: .white, maxWidth: maxWidth, maxLines: 0).height
+            : 0
+        let nextHeight = showNextLine
+            ? makeTextLayout(text: trimmedNext, fontSize: nextFontSize, weight: .semibold, color: .white, maxWidth: maxWidth, maxLines: 1).height
+            : 0
+
+        let totalHeight = mainHeight
+            + (hasTranslation ? gapMainToTrans + transHeight : 0)
+            + (showNextLine ? gapToNext + nextHeight : 0)
+        let idealStartY = floor((canvasSize.height - totalHeight) / 2.0)
+        let mainOriginY = max(verticalPadding, idealStartY)
+        let transOriginY = mainOriginY + mainHeight + gapMainToTrans
+        let nextBaseY = hasTranslation ? transOriginY + transHeight : mainOriginY + mainHeight
+        let nextOriginY = nextBaseY + gapToNext
+
+        return LyricLayoutResult(
+            mainText: mainText,
+            translation: hasTranslation ? trimmedTrans : nil,
+            nextText: showNextLine ? trimmedNext : nil,
+            canvasSize: canvasSize,
+            horizontalPadding: horizontalPadding,
+            verticalPadding: verticalPadding,
+            maxWidth: maxWidth,
+            maxContentHeight: maxContentHeight,
+            mainFont: mainFont,
+            mainFontSize: mainFontSize,
+            transFont: transFont,
+            transFontSize: transFontSize,
+            nextFont: nextFont,
+            nextFontSize: nextFontSize,
+            mainLayoutManager: mainLayout.layoutManager,
+            mainTextContainer: mainLayout.container,
+            mainHeight: mainHeight,
+            transHeight: transHeight,
+            nextHeight: nextHeight,
+            mainOriginY: mainOriginY,
+            transOriginY: transOriginY,
+            nextOriginY: nextOriginY,
+            totalHeight: totalHeight,
+            showNextLine: showNextLine,
+            hasTranslation: hasTranslation
+        )
     }
 
     static func makeBackgroundImage(from artwork: UIImage?) -> CGImage? {
