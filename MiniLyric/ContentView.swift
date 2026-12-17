@@ -31,10 +31,6 @@ struct ContentView: View {
     @StateObject private var lyricManager = LyricManager()
     @StateObject private var pipRenderer = PiPRenderer()
 
-    private var lyricSnapshot: String {
-        "\(lyricManager.currentLyric)\u{1F}\(lyricManager.nextLyric)"
-    }
-
     var body: some View {
         VStack(spacing: 20) {
             Text("MiniLyric")
@@ -51,10 +47,16 @@ struct ContentView: View {
             }
             .padding(.horizontal)
 
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 Text(lyricManager.currentLyric)
                     .font(.headline)
                     .multilineTextAlignment(.center)
+                if let translation = lyricManager.currentTranslation, !translation.isEmpty {
+                    Text(translation)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
                 if !lyricManager.nextLyric.isEmpty {
                     Text(lyricManager.nextLyric)
                         .font(.subheadline)
@@ -69,10 +71,7 @@ struct ContentView: View {
             .padding(.horizontal)
 
             Button(action: {
-                pipRenderer.togglePiP(
-                    currentText: lyricManager.currentLyric,
-                    nextText: lyricManager.nextLyric
-                )
+                pipRenderer.togglePiP()
             }) {
                 Label(
                     pipRenderer.isPiPActive ? "关闭桌面悬浮歌词" : "开启桌面悬浮歌词",
@@ -99,6 +98,8 @@ struct ContentView: View {
                 Text(lyricManager.statusMessage)
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
                 if !pipRenderer.errorMessage.isEmpty {
                     Text(pipRenderer.errorMessage)
                         .font(.caption)
@@ -111,20 +112,24 @@ struct ContentView: View {
         }
         .background(
             PiPHostView { layer in
-                pipRenderer.attach(
-                    displayLayer: layer,
-                    initialCurrent: lyricManager.currentLyric,
-                    initialNext: lyricManager.nextLyric
+                pipRenderer.attach(displayLayer: layer)
+                pipRenderer.setLyrics(lyricManager.lines)
+                pipRenderer.updateArtwork(
+                    lyricManager.artworkImage,
+                    songKey: "\(lyricManager.trackTitle)|\(lyricManager.artistName)"
                 )
             }
             .frame(width: 300, height: 75)
             .opacity(0.01)
             .allowsHitTesting(false)
         )
-        .onChange(of: lyricSnapshot) { _ in
-            pipRenderer.renderText(
-                current: lyricManager.currentLyric,
-                next: lyricManager.nextLyric
+        .onChange(of: lyricManager.lines) { newLines in
+            pipRenderer.setLyrics(newLines)
+        }
+        .onChange(of: lyricManager.trackTitle) { _ in
+            pipRenderer.updateArtwork(
+                lyricManager.artworkImage,
+                songKey: "\(lyricManager.trackTitle)|\(lyricManager.artistName)"
             )
         }
     }
