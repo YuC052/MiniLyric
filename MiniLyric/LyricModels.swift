@@ -1,9 +1,16 @@
 import Foundation
 
+enum LyricSyncMode: String, Codable {
+    case wordByWord
+    case lineOnly
+}
+
 struct LyricWord: Equatable, Codable {
     let text: String
     let startTime: TimeInterval
     let duration: TimeInterval
+
+    var endTime: TimeInterval { startTime + duration }
 }
 
 struct LyricLine: Equatable, Codable {
@@ -12,6 +19,11 @@ struct LyricLine: Equatable, Codable {
     let text: String
     var translation: String?
     let words: [LyricWord]?
+
+    var syncMode: LyricSyncMode {
+        if let words = words, !words.isEmpty { return .wordByWord }
+        return .lineOnly
+    }
 }
 
 enum TranslationSource: String, Codable {
@@ -248,6 +260,7 @@ enum YRCParser {
         for rawLine in yrc.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
+            if line.hasPrefix("{") { continue }
             let ns = line as NSString
             let fullRange = NSRange(location: 0, length: ns.length)
             guard let header = headerRegex.firstMatch(in: line, range: fullRange),

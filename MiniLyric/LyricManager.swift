@@ -109,7 +109,7 @@ final class LyricManager: ObservableObject {
 
         lines = result.lines
         lyricsRevision += 1
-        let wordHint = result.isWordByWord ? "逐字" : "逐行"
+        let wordHint = result.isWordByWord ? "真逐字" : "逐行整句亮"
         let transHint: String
         switch result.translationSource {
         case .human:
@@ -126,8 +126,9 @@ final class LyricManager: ObservableObject {
             }
         }
         let displaySource = result.source
-            .replacingOccurrences(of: "NetEase-YRC", with: "网易云")
+            .replacingOccurrences(of: "NetEase-YRC", with: "网易云YRC")
             .replacingOccurrences(of: "NetEase-LRC", with: "网易云")
+            .replacingOccurrences(of: "Kugou-KRC", with: "酷狗KRC")
         statusMessage = "\(displaySource) · \(wordHint) · \(result.lines.count) 行 · \(transHint)"
         updateDisplay(at: player.currentPlaybackTime)
     }

@@ -96,7 +96,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         guard songKey != artworkSongKey || (artworkBackground == nil && image != nil) else { return }
         artworkSongKey = songKey
         artworkBackground = LyricSampleBufferFactory.makeBackgroundImage(from: image)
-        print("[PiP-V2.5] artworkBg cached=\(artworkBackground != nil) song=\(songKey)")
+        print("[PiP-V2.8] artworkBg cached=\(artworkBackground != nil) song=\(songKey)")
         if pipController?.isPictureInPictureActive == true {
             renderCurrentFrame()
         }
@@ -217,27 +217,9 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         renderCurrentFrame()
     }
 
-    private func progressFor(line: LyricLine, at time: TimeInterval) -> Double {
-        if let words = line.words, !words.isEmpty {
-            let totalChars = words.reduce(0) { $0 + max($1.text.count, 0) }
-            guard totalChars > 0 else { return 0 }
-            var sung = 0.0
-            for word in words {
-                let chars = max(word.text.count, 0)
-                if time >= word.startTime + word.duration {
-                    sung += Double(chars)
-                } else if time >= word.startTime {
-                    let fraction = word.duration > 0 ? (time - word.startTime) / word.duration : 1.0
-                    sung += Double(chars) * min(max(fraction, 0), 1)
-                    break
-                } else {
-                    break
-                }
-            }
-            return min(max(sung / Double(totalChars), 0), 1)
-        }
-        let span = max(line.endTime - line.startTime, 0.5)
-        return min(max((time - line.startTime) / span, 0), 1)
+    private func wordSweepPosition(for line: LyricLine, at time: TimeInterval) -> Double? {
+        guard let words = line.words, !words.isEmpty else { return nil }
+        return LyricSampleBufferFactory.computeWordSweepCharPosition(words: words, currentTime: time)
     }
 
     private func renderCurrentFrame() {
@@ -286,12 +268,13 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         } else {
             nextLine = lines.first
         }
-        let progress = currentLine.map { progressFor(line: $0, at: time) } ?? 0
+        let wordSweep: Double? = currentLine.flatMap { wordSweepPosition(for: $0, at: time) }
 
         guard let sampleBuffer = LyricSampleBufferFactory.makeSampleBuffer(
             currentLine: currentLine,
             nextLine: nextLine,
-            progress: progress,
+            progress: 0.0,
+            wordSweepCharPosition: wordSweep,
             translation: currentLine?.translation,
             previousLine: previousLine,
             rawT: rawT,

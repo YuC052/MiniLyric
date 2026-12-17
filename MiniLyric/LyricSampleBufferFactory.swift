@@ -112,6 +112,7 @@ enum LyricSampleBufferFactory {
         currentLine: LyricLine?,
         nextLine: LyricLine?,
         progress: Double,
+        wordSweepCharPosition: Double? = nil,
         translation: String?,
         previousLine: LyricLine? = nil,
         rawT: CGFloat = 1.0,
@@ -292,15 +293,8 @@ enum LyricSampleBufferFactory {
             }
         }
 
-        // 2. New main lyric: base dim text drawn directly on canvas, highlight overlaid from offscreen image
-        let dimBlock = makeBlock(
-            displayText,
-            fontSize: layout.mainFontSize,
-            weight: .bold,
-            color: UIColor.white.withAlphaComponent(0.36),
-            maxWidth: layout.maxWidth,
-            maxLineCount: 0
-        )
+        // 2. New main lyric: wordByWord uses dim base + offscreen highlight; lineOnly uses Scheme A full white
+        let hasWordTiming = !(currentLine?.words?.isEmpty ?? true)
         let mainOrigin = CGPoint(x: layout.horizontalPadding, y: layout.mainOriginY)
         let mainAnchor = CGPoint(x: layout.horizontalPadding, y: layout.mainOriginY + layout.mainHeight / 2.0)
 
@@ -311,13 +305,39 @@ enum LyricSampleBufferFactory {
             context.scaleBy(x: inScale, y: inScale)
             context.translateBy(x: -mainAnchor.x, y: -mainAnchor.y)
 
-            dimBlock.layoutManager.drawGlyphs(
-                forGlyphRange: dimBlock.layoutManager.glyphRange(for: dimBlock.textContainer),
-                at: mainOrigin
-            )
+            if hasWordTiming {
+                let dimBlock = makeBlock(
+                    displayText,
+                    fontSize: layout.mainFontSize,
+                    weight: .bold,
+                    color: UIColor.white.withAlphaComponent(0.36),
+                    maxWidth: layout.maxWidth,
+                    maxLineCount: 0
+                )
+                dimBlock.layoutManager.drawGlyphs(
+                    forGlyphRange: dimBlock.layoutManager.glyphRange(for: dimBlock.textContainer),
+                    at: mainOrigin
+                )
 
-            if clampedProgress > 0.0, let highlightImage = makeHighlightImage(layout: layout, progress: clampedProgress) {
-                highlightImage.draw(at: CGPoint(x: mainOrigin.x - 8.0, y: mainOrigin.y - 8.0))
+                let totalChars = Double((displayText as NSString).length)
+                let sweepPosition: Double
+                if let provided = wordSweepCharPosition {
+                    sweepPosition = provided
+                } else {
+                    sweepPosition = totalChars * clampedProgress
+                }
+                if sweepPosition > 0.0, let highlightImage = makeHighlightImage(layout: layout, sweepCharPosition: sweepPosition) {
+                    highlightImage.draw(at: CGPoint(x: mainOrigin.x - 8.0, y: mainOrigin.y - 8.0))
+                }
+            } else {
+                // Scheme A: ordinary line-only LRC lights up the whole line immediately, no fake sweep
+                let mainBlock = layout.mainBlock
+                context.setShadow(offset: .zero, blur: 6, color: UIColor.white.withAlphaComponent(0.30).cgColor)
+                mainBlock.layoutManager.drawGlyphs(
+                    forGlyphRange: mainBlock.layoutManager.glyphRange(for: mainBlock.textContainer),
+                    at: mainOrigin
+                )
+                context.setShadow(offset: .zero, blur: 0, color: nil)
             }
 
             context.restoreGState()
@@ -384,7 +404,7 @@ enum LyricSampleBufferFactory {
         context.restoreGState()
     }
 
-    private static func makeHighlightImage(layout: LyricLayoutResult, progress: Double) -> UIImage? {
+    private static func makeHighlightImage(layout: LyricLayoutResult, sweepCharPosition: Double) -> UIImage? {
         let block = layout.mainBlock
         let padding: CGFloat = 8.0
         let imageSize = CGSize(width: block.size.width + padding * 2.0, height: block.size.height + padding * 2.0)
@@ -394,7 +414,6 @@ enum LyricSampleBufferFactory {
         format.scale = 1.0
         format.opaque = false
         let renderer = UIGraphicsImageRenderer(size: imageSize, format: format)
-        let clampedProgress = min(max(progress, 0.0), 1.0)
 
         return renderer.image { rendererContext in
             let context = rendererContext.cgContext
@@ -404,7 +423,7 @@ enum LyricSampleBufferFactory {
             let glyphRangeAll = layoutManager.glyphRange(for: container)
             let origin = CGPoint(x: padding, y: padding)
             let utf16Length = block.textStorage.length
-            let sweepChars = Double(utf16Length) * clampedProgress
+            let sweepChars = min(max(sweepCharPosition, 0.0), Double(utf16Length))
 
             layoutManager.enumerateLineFragments(forGlyphRange: glyphRangeAll) { _, lineUsedRect, _, glyphRange, _ in
                 let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
@@ -433,7 +452,7 @@ enum LyricSampleBufferFactory {
                     context.setShadow(offset: .zero, blur: 0, color: nil)
                     context.setBlendMode(.destinationIn)
 
-                    let feather: CGFloat = 22.0
+                    let feather: CGFloat = 20.0
                     let startPoint = CGPoint(x: sweepX - feather * 0.6, y: lineRect.minY)
                     let endPoint = CGPoint(x: sweepX + feather * 0.4, y: lineRect.minY)
                     let featherColors = [
@@ -453,6 +472,27 @@ enum LyricSampleBufferFactory {
                 }
             }
         }
+    }
+
+    static func computeWordSweepCharPosition(words: [LyricWord], currentTime: TimeInterval) -> Double {
+        var charOffset = 0.0
+        var totalChars = 0.0
+        for word in words {
+            totalChars += Double(word.text.utf16.count)
+        }
+        for word in words {
+            let chars = Double(word.text.utf16.count)
+            if currentTime < word.startTime {
+                return charOffset
+            }
+            if currentTime < word.endTime {
+                let duration = max(word.duration, 0.01)
+                let fraction = min(max((currentTime - word.startTime) / duration, 0.0), 1.0)
+                return charOffset + fraction * chars
+            }
+            charOffset += chars
+        }
+        return totalChars
     }
 
     static func computeAdaptiveLayout(
