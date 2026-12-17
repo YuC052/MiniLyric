@@ -3,68 +3,14 @@ import AVFoundation
 import UIKit
 import Combine
 
-final class LyricsPiPViewController: AVPictureInPictureVideoCallViewController {
-    private let currentLabel = UILabel()
-    private let nextLabel = UILabel()
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 1.0)
-        configure(currentLabel, size: 56, weight: .bold, color: .white)
-        configure(nextLabel, size: 36, weight: .medium, color: UIColor(white: 0.68, alpha: 1.0))
-        view.addSubview(currentLabel)
-        view.addSubview(nextLabel)
-    }
-
-    private func configure(_ label: UILabel, size: CGFloat, weight: UIFont.Weight, color: UIColor) {
-        label.textColor = color
-        label.font = .systemFont(ofSize: size, weight: weight)
-        label.textAlignment = .center
-        label.numberOfLines = 1
-        label.adjustsFontSizeToFitWidth = true
-        label.minimumScaleFactor = 0.35
-        label.lineBreakMode = .byTruncatingTail
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        layoutLabels()
-    }
-
-    private func layoutLabels() {
-        let bounds = view.bounds
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        let inset: CGFloat = 24
-        let width = max(0, bounds.width - inset * 2)
-        let hasNext = !(nextLabel.text ?? "").isEmpty
-        if hasNext {
-            let topHeight = bounds.height * 0.58
-            currentLabel.frame = CGRect(x: inset, y: 0, width: width, height: topHeight)
-            nextLabel.frame = CGRect(x: inset, y: topHeight, width: width, height: bounds.height - topHeight)
-        } else {
-            currentLabel.frame = CGRect(x: inset, y: 0, width: width, height: bounds.height)
-            nextLabel.frame = .zero
-        }
-    }
-
-    func update(current: String, next: String) {
-        if !isViewLoaded {
-            loadViewIfNeeded()
-        }
-        currentLabel.text = current
-        nextLabel.text = next
-        nextLabel.isHidden = next.isEmpty
-        layoutLabels()
-    }
-}
-
-final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
+final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBufferPlaybackDelegate, AVPictureInPictureControllerDelegate {
     @Published var isPiPActive: Bool = false
     @Published var errorMessage: String = ""
 
-    private weak var sourceView: UIView?
+    private var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
-    private let pipContentViewController = LyricsPiPViewController()
+    private var currentLyric: String = ""
+    private var nextLyric: String = ""
     private var pipRetryCount: Int = 0
     private var retryWorkItem: DispatchWorkItem?
 
@@ -73,11 +19,19 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureControlle
         setupAudioSession()
     }
 
-    func attach(sourceView: UIView, initialCurrent: String, initialNext: String) {
-        pipContentViewController.update(current: initialCurrent, next: initialNext)
-        guard self.sourceView !== sourceView else { return }
-        self.sourceView = sourceView
+    func attach(displayLayer: AVSampleBufferDisplayLayer, initialCurrent: String, initialNext: String) {
+        currentLyric = initialCurrent
+        nextLyric = initialNext
+
+        if self.displayLayer === displayLayer {
+            renderLyric()
+            return
+        }
+
+        self.displayLayer = displayLayer
+        displayLayer.videoGravity = .resizeAspect
         setupAudioSession()
+        print("[PiP-Verify] attach layer=\(ObjectIdentifier(displayLayer)) bounds=\(displayLayer.bounds)")
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             DispatchQueue.main.async {
@@ -86,15 +40,17 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureControlle
             return
         }
 
-        pipContentViewController.preferredContentSize = CGSize(width: 640, height: 180)
         let source = AVPictureInPictureController.ContentSource(
-            activeVideoCallSourceView: sourceView,
-            contentViewController: pipContentViewController
+            sampleBufferDisplayLayer: displayLayer,
+            playbackDelegate: self
         )
         let controller = AVPictureInPictureController(contentSource: source)
         controller.delegate = self
+        controller.requiresLinearPlayback = true
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         self.pipController = controller
+
+        renderLyric()
     }
 
     private func setupAudioSession() {
@@ -123,8 +79,10 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureControlle
             retryWorkItem = nil
             pipRetryCount = 0
             errorMessage = ""
+            currentLyric = currentText
+            nextLyric = nextText
             setupAudioSession()
-            renderText(current: currentText, next: nextText)
+            renderLyric()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 guard let self = self, let pip = self.pipController else { return }
                 self.startPiPWhenReady(pip: pip, attemptsLeft: 4)
@@ -149,13 +107,56 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureControlle
     }
 
     func renderText(current: String, next: String) {
+        currentLyric = current
+        nextLyric = next
+        renderLyric()
+    }
+
+    private func renderLyric() {
         if Thread.isMainThread {
-            pipContentViewController.update(current: current, next: next)
+            enqueueCurrentFrame()
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.pipContentViewController.update(current: current, next: next)
+                self?.enqueueCurrentFrame()
             }
         }
+    }
+
+    private func enqueueCurrentFrame() {
+        guard let layer = displayLayer,
+              let sampleBuffer = LyricSampleBufferFactory.makeSampleBuffer(current: currentLyric, next: nextLyric) else { return }
+        print("[PiP-Verify] enqueue-pre layer=\(ObjectIdentifier(layer)) status=\(layer.status.rawValue) ready=\(layer.isReadyForMoreMediaData) error=\(String(describing: layer.error))")
+        if layer.status == .failed {
+            layer.flush()
+        }
+        layer.enqueue(sampleBuffer)
+        print("[PiP-Verify] enqueue-post layer=\(ObjectIdentifier(layer)) status=\(layer.status.rawValue) ready=\(layer.isReadyForMoreMediaData) error=\(String(describing: layer.error))")
+    }
+
+    private func logDelegateEvent(_ name: String, size: CMVideoDimensions? = nil) {
+        let layerID = displayLayer.map { String(describing: ObjectIdentifier($0)) } ?? "nil"
+        let sizeText = size.map { "\($0.width)x\($0.height)" } ?? "-"
+        print("[PiP-Verify] \(name) active=\(isPiPActive) layer=\(layerID) renderSize=\(sizeText)")
+    }
+
+    // MARK: - AVPictureInPictureSampleBufferPlaybackDelegate
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {}
+
+    func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+        return CMTimeRange(start: .zero, duration: .positiveInfinity)
+    }
+
+    func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        return false
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
+        logDelegateEvent("didTransitionToRenderSize", size: newRenderSize)
+        renderLyric()
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
+        completionHandler()
     }
 
     // MARK: - AVPictureInPictureControllerDelegate
@@ -166,6 +167,8 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureControlle
             self.pipRetryCount = 0
             self.isPiPActive = true
             self.errorMessage = ""
+            self.logDelegateEvent("didStartPictureInPicture")
+            self.renderLyric()
         }
     }
 
@@ -187,6 +190,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureControlle
                 let work = DispatchWorkItem { [weak self] in
                     guard let self = self, let pip = self.pipController else { return }
                     self.setupAudioSession()
+                    self.renderLyric()
                     self.startPiPWhenReady(pip: pip, attemptsLeft: 2)
                 }
                 self.retryWorkItem = work

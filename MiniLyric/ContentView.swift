@@ -1,31 +1,30 @@
 import SwiftUI
 import AVFoundation
 
-// 画中画源视图：仅作为系统 PiP 动画的起点，真正内容由 LyricsPiPViewController 渲染
-final class PiPSourceView: UIView {
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = UIColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 1.0)
+final class SampleBufferDisplayView: UIView {
+    override class var layerClass: AnyClass {
+        AVSampleBufferDisplayLayer.self
     }
 
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        backgroundColor = UIColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 1.0)
+    var displayLayer: AVSampleBufferDisplayLayer {
+        layer as! AVSampleBufferDisplayLayer
     }
 }
 
 struct PiPHostView: UIViewRepresentable {
-    let onViewReady: (UIView) -> Void
+    let onLayerReady: (AVSampleBufferDisplayLayer) -> Void
 
-    func makeUIView(context: Context) -> PiPSourceView {
-        let view = PiPSourceView()
+    func makeUIView(context: Context) -> SampleBufferDisplayView {
+        let view = SampleBufferDisplayView()
+        view.backgroundColor = .clear
+        view.displayLayer.videoGravity = .resizeAspect
         DispatchQueue.main.async {
-            onViewReady(view)
+            onLayerReady(view.displayLayer)
         }
         return view
     }
 
-    func updateUIView(_ uiView: PiPSourceView, context: Context) {}
+    func updateUIView(_ uiView: SampleBufferDisplayView, context: Context) {}
 }
 
 struct ContentView: View {
@@ -41,41 +40,6 @@ struct ContentView: View {
             Text("MiniLyric")
                 .font(.largeTitle.bold())
                 .padding(.top, 16)
-
-            // 画中画实时预览与宿主视图
-            ZStack {
-                PiPHostView { view in
-                    pipRenderer.attach(
-                        sourceView: view,
-                        initialCurrent: lyricManager.currentLyric,
-                        initialNext: lyricManager.nextLyric
-                    )
-                }
-                VStack(spacing: 2) {
-                    Text(lyricManager.currentLyric)
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.5)
-                    if !lyricManager.nextLyric.isEmpty {
-                        Text(lyricManager.nextLyric)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(Color(white: 0.68))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.5)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .allowsHitTesting(false)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 84)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color.white.opacity(0.15), lineWidth: 1)
-            )
-            .padding(.horizontal)
 
             VStack(spacing: 6) {
                 Text(lyricManager.trackTitle)
@@ -145,6 +109,18 @@ struct ContentView: View {
             }
             .padding(.bottom, 16)
         }
+        .background(
+            PiPHostView { layer in
+                pipRenderer.attach(
+                    displayLayer: layer,
+                    initialCurrent: lyricManager.currentLyric,
+                    initialNext: lyricManager.nextLyric
+                )
+            }
+            .frame(width: 300, height: 75)
+            .opacity(0.01)
+            .allowsHitTesting(false)
+        )
         .onChange(of: lyricSnapshot) { _ in
             pipRenderer.renderText(
                 current: lyricManager.currentLyric,
