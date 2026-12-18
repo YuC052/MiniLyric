@@ -800,7 +800,7 @@ enum KugouLyricProvider {
                 ))
             }
 
-            let fallbackText = bodyStart < ns.length ? ns.substring(with: bodyRange) : ""
+            let fallbackText = wordMatches.isEmpty && bodyStart < ns.length ? ns.substring(with: bodyRange) : ""
             let normalized = LyricTextNormalizer.normalizeWordsAndText(rawWords, fallbackText: fallbackText)
             guard !normalized.text.isEmpty else { continue }
 
