@@ -183,11 +183,11 @@ private final class TTMLParserDelegate: NSObject, XMLParserDelegate {
                     let lang = currentTranslationLang
                     let cleaned = LyricTextNormalizer.cleanLineText(currentTranslationText)
                     if !cleaned.isEmpty {
-                        if currentLine?.translationsByLang[lang] == nil {
+                        if let existing = currentLine?.translationsByLang[lang] {
+                            currentLine?.translationsByLang[lang] = existing + " " + cleaned
+                        } else {
                             currentLine?.translationOrder.append(lang)
                             currentLine?.translationsByLang[lang] = cleaned
-                        } else {
-                            currentLine?.translationsByLang[lang] = (currentLine?.translationsByLang[lang] ?? "") + " " + cleaned
                         }
                     }
                     currentTranslationText = ""
