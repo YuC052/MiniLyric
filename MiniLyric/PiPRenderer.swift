@@ -10,6 +10,15 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     @Published var isPiPActive: Bool = false
     @Published var errorMessage: String = ""
 
+    @Published private(set) var onsetDelayMS = 0
+
+    func setOnsetDelay(_ value: Int) {
+        guard !currentSongKey.isEmpty else { return }
+        onsetDelayMS = min(500, max(0, value))
+        UserDefaults.standard.set(onsetDelayMS, forKey: "onset." + currentSongKey)
+        renderCurrentFrame(force: true)
+    }
+
     private var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
     private var lines: [LyricLine] = []
@@ -98,8 +107,9 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
 
     func setLyrics(_ newLines: [LyricLine], songKey: String = "", placeholderText: String? = nil) {
         let isSongSwitch = (!songKey.isEmpty && songKey != currentSongKey) || newLines.isEmpty
-        if !songKey.isEmpty {
+        if !songKey.isEmpty && songKey != currentSongKey {
             currentSongKey = songKey
+            onsetDelayMS = UserDefaults.standard.integer(forKey: "onset." + songKey)
         }
         self.placeholderText = placeholderText
         if isSongSwitch {
@@ -279,7 +289,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
 
     private func wordSweepPosition(for line: LyricLine, at time: TimeInterval) -> Double? {
         guard let words = line.words, !words.isEmpty else { return nil }
-        return LyricSampleBufferFactory.computeWordSweepCharPosition(words: words, currentTime: time)
+        return LyricSampleBufferFactory.computeWordSweepCharPosition(words: words, currentTime: line.sweepTime(time, delayMS: onsetDelayMS))
     }
 
     private func renderCurrentFrame(force: Bool = false) {

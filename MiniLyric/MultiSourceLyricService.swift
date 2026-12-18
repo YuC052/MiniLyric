@@ -82,7 +82,10 @@ final class MultiSourceLyricService {
         onUpdate: @escaping (LyricFetchResult) -> Void
     ) {
         let roundedDuration = duration > 0 ? Int(duration.rounded()) : 0
-        let key = "v3.0_\(artist.lowercased())|\(title.lowercased())|\(roundedDuration)"
+        let korean = TrackQueryNormalizer.isRiseOriginal(title: title, artist: artist, album: album, duration: duration)
+        let title = korean ? "눈, 코, 입" : title
+        let artist = korean ? "TAEYANG" : artist
+        let key = "v3.1_\(album.lowercased())|\(artist.lowercased())|\(title.lowercased())|\(roundedDuration)"
 
         if forceRefresh {
             cacheLock.lock()
@@ -134,7 +137,7 @@ final class MultiSourceLyricService {
                 context: context
             ) { [weak self] wordResult in
                 guard let self = self else { return }
-                if let wordResult = wordResult {
+                if let wordResult = wordResult, !korean || LyricLanguageDetector.detectSourceLanguage(lines: wordResult.lines) == "ko" {
                     self.supplementTranslations(
                         result: wordResult,
                         ncmIDs: ncmIDs,
@@ -155,7 +158,7 @@ final class MultiSourceLyricService {
                     context: context
                 ) { [weak self] lineResult in
                     guard let self = self else { return }
-                    if let lineResult = lineResult {
+                    if let lineResult = lineResult, !korean || LyricLanguageDetector.detectSourceLanguage(lines: lineResult.lines) == "ko" {
                         self.supplementTranslations(
                             result: lineResult,
                             ncmIDs: ncmIDs,
@@ -301,8 +304,8 @@ final class MultiSourceLyricService {
         completion: @escaping (LyricFetchResult?) -> Void
     ) {
         // 1. Check already-fetched NetEase LRC results first (zero extra network)
-        let cachedNCM = context.allCachedNetEaseResults().filter { !$0.lines.isEmpty }
-        if let bestNCM = cachedNCM.max(by: { translationCoverage(lines: $0.lines) < translationCoverage(lines: $1.lines) }) {
+        let cachedNCM = ncmIDs.compactMap { context.cachedNetEase(for: $0).value }
+        if let bestNCM = cachedNCM.first(where: { !$0.lines.isEmpty }) {
             completion(bestNCM)
             return
         }

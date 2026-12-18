@@ -97,6 +97,22 @@ enum VerifyParsers {
         ]), "English song with Chinese credits must NOT be classified as Chinese")
         expect(LyricTranslator.decodeHTMLEntities("you&#39;ve &amp; &#x2019;ok&#8217;") == "you've & ’ok’", "HTML entity decoding failed")
 
+        let timing = LyricLine(startTime: 30.26, endTime: 32.06, text: "测试", translation: nil,
+            words: [LyricWord(text: "测", startTime: 30.26, duration: 1.16),
+                    LyricWord(text: "试", startTime: 31.42, duration: 0.64)])
+        expect(timing.sweepTime(30.35, delayMS: 150) < 30.26, "Onset gate")
+        expect(timing.sweepTime(31.42, delayMS: 150) == 31.42, "Last word unchanged")
+        expect(timing.sweepTime(30.35, delayMS: 0) == 30.35, "No default shift")
+        expect(TrackQueryNormalizer.isRiseOriginal(title: "Eyes, Nose, Lips", artist: "太陽", album: "Rise", duration: 229.99), "Rise original")
+        expect(!TrackQueryNormalizer.isRiseOriginal(title: "Eyes, Nose, Lips", artist: "TAEYANG", album: "Single", duration: 232), "Separate Japanese recording")
+        expect(TrackQueryNormalizer.normalizedForCompare("王傑") == TrackQueryNormalizer.normalizedForCompare("王杰"), "Traditional artist")
+        for (text, lang) in [("ひらがなのテスト", "ja"), ("오늘도 함께 걸어요", "ko"), ("Walking together", "en")] {
+            let sample = LyricLine(startTime: 0, endTime: 2, text: text, translation: nil, words: nil)
+            expect(LyricLanguageDetector.detectSourceLanguage(lines: [sample]) == lang, "Language " + lang)
+        }
+        expect(LyricLanguageDetector.isChinese("今天一起去散步"), "Chinese detection")
+        expect(TrackQueryNormalizer.score(title: "Song (JPN Ver.)", artist: "Artist", duration: 230,
+            wantedTitle: "Song (Korean Ver.)", wantedArtist: "Artist", wantedDuration: 230) < TrackQueryNormalizer.minimumAcceptableScore, "Language mismatch")
         print("ALL_PARSER_TESTS_PASSED")
     }
 }

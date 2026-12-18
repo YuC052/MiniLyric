@@ -92,6 +92,18 @@ struct ContentView: View {
             }
             .padding(.horizontal)
 
+            if lyricManager.lines.contains(where: { ($0.words?.count ?? 0) > 1 }) {
+                HStack {
+                    Stepper("句首延后 \(pipRenderer.onsetDelayMS) 毫秒",
+                            value: Binding(get: { pipRenderer.onsetDelayMS },
+                                           set: { pipRenderer.setOnsetDelay($0) }),
+                            in: 0...500, step: 25)
+                    Button("重置") { pipRenderer.setOnsetDelay(0) }
+                }
+                .font(.subheadline)
+                .padding(.horizontal)
+            }
+
             Button("重新匹配当前歌曲歌词") {
                 lyricManager.refreshCurrentSong()
             }

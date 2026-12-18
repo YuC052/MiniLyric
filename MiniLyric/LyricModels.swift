@@ -20,6 +20,18 @@ struct LyricLine: Equatable, Codable {
     var translation: String?
     let words: [LyricWord]?
 
+    // Delay the start of the sweep only. Return to the original clock by the last word.
+    func sweepTime(_ time: TimeInterval, delayMS: Int) -> TimeInterval {
+        guard delayMS > 0, let words = words, words.count > 1,
+              let first = words.first, let last = words.last else { return time }
+        let start = first.startTime
+        let span = min(2.0, last.startTime - start)
+        guard span > 0, time >= start, time < start + span else { return time }
+        let delay = min(Double(delayMS) / 1000, span * 0.25)
+        if time < start + delay { return start.nextDown }
+        return start + (time - start - delay) * span / (span - delay)
+    }
+
     var syncMode: LyricSyncMode {
         if let words = words, !words.isEmpty { return .wordByWord }
         return .lineOnly
@@ -200,6 +212,10 @@ enum TrackQueryNormalizer {
         ("cover", ["cover", "翻唱", "改编版", "tribute"]),
         ("speed", ["slowed", "sped up", "speed up", "nightcore", "降调", "升调", "变速"]),
         ("dj", ["dj版", "dj ", " dj", "串烧"]),
+        ("ja", ["jpn ver", "japanese ver", "-jpn-", "日语版", "日語版", "日本語版"]),
+        ("ko", ["korean ver", "kor ver", "-kr-", "韩语版", "韓語版", "한국어 버전"]),
+        ("en", ["english ver", "eng ver", "英文版", "英语版"]),
+        ("zh", ["chinese ver", "mandarin ver", "中文版", "国语版", "國語版"]),
         ("demo", ["demo", "小样"])
     ]
 
@@ -263,13 +279,24 @@ enum TrackQueryNormalizer {
         return first.isEmpty ? cleaned : first
     }
 
+    static func isRiseOriginal(title: String, artist: String, album: String, duration: Double) -> Bool {
+        let record = normalizedForCompare(cleanTitle(album))
+        return ["eyesnoselips", "눈코입", "眼鼻嘴"].contains(normalizedForCompare(title))
+            && ["taeyang", "太阳", "太陽", "태양", "solfrombigbang"].contains(normalizedForCompare(artist))
+            && (record == "rise" || (record.isEmpty && abs(duration - 230) < 1))
+            && (duration == 0 || abs(duration - 230) < 1.5)
+    }
+
     static func searchQueries(title: String, artist: String) -> [(title: String, artist: String)] {
         let cleanedTitle = cleanTitle(title)
         let strippedTitle = baseTitle(title)
         let cleanedArtist = cleanTitle(artist)
         let mainArtist = primaryArtist(artist)
 
+        let simplified = StringTransform("Traditional-Simplified")
         let candidates: [(String, String)] = [
+            (cleanedTitle.applyingTransform(simplified, reverse: false) ?? cleanedTitle,
+             mainArtist.applyingTransform(simplified, reverse: false) ?? mainArtist),
             (cleanedTitle, mainArtist),
             (strippedTitle, mainArtist),
             (cleanedTitle, cleanedArtist),
@@ -291,7 +318,9 @@ enum TrackQueryNormalizer {
 
     static func normalizedForCompare(_ text: String) -> String {
         let allowed = CharacterSet.alphanumerics
-        return String(text.lowercased().unicodeScalars.filter { allowed.contains($0) })
+        let folded = text.precomposedStringWithCanonicalMapping.folding(options: [.widthInsensitive], locale: nil)
+        let key = folded.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? folded
+        return String(key.lowercased().unicodeScalars.filter { allowed.contains($0) })
     }
 
     static func similarity(_ a: String, _ b: String) -> Double {
@@ -361,6 +390,12 @@ enum TrackQueryNormalizer {
             similarity(candMainArtist, targetFullArtist) * 0.95
         )
 
+        if !targetMainArtist.isEmpty && !candMainArtist.isEmpty && artistSim < 0.25,
+           candMainArtist.allSatisfy({ $0.isASCII }), targetMainArtist.allSatisfy({ $0.isASCII }) {
+            return -5
+        }
+        if let d = duration, d > 0, wantedDuration > 0,
+           abs(d - wantedDuration) > max(10, wantedDuration * 0.05) { return -5 }
         var value = titleSim * 2.2 + artistSim * 1.2
 
         if wantedDuration > 0, let candidateDuration = duration, candidateDuration > 0 {
@@ -378,8 +413,11 @@ enum TrackQueryNormalizer {
             }
         }
 
+        let languages = ["ja", "ko", "en", "zh"]
         let candTags = extractVersionTags(title)
         let targetTags = extractVersionTags(wantedTitle)
+        if !candTags.intersection(languages).isEmpty && !targetTags.intersection(languages).isEmpty &&
+            candTags.intersection(languages) != targetTags.intersection(languages) { return -5 }
         for tag in candTags where !targetTags.contains(tag) {
             value -= 1.8
         }
