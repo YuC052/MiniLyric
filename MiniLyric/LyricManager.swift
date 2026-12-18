@@ -12,20 +12,47 @@ final class LyricManager: ObservableObject {
     @Published var statusMessage: String = "就绪"
     @Published var lines: [LyricLine] = []
     @Published var lyricsRevision: Int = 0
+    @Published var currentSongKey: String = ""
     @Published var artworkImage: UIImage? = nil
+    @Published var playbackStateRaw: Int = 0
 
     private let player = MPMusicPlayerController.systemMusicPlayer
     private var timer: Timer?
+    private var nowPlayingObserver: NSObjectProtocol?
+    private var playbackStateObserver: NSObjectProtocol?
     private var lastSongID: String = ""
     private var requestSequence: Int = 0
+    private var pendingForceRefresh: Bool = false
 
     init() {
         requestAuthorization()
+        player.beginGeneratingPlaybackNotifications()
+        nowPlayingObserver = NotificationCenter.default.addObserver(
+            forName: .MPMusicPlayerControllerNowPlayingItemDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.syncPlayback()
+        }
+        playbackStateObserver = NotificationCenter.default.addObserver(
+            forName: .MPMusicPlayerControllerPlaybackStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.syncPlayback()
+        }
         startMonitoring()
     }
 
     deinit {
         timer?.invalidate()
+        if let observer = nowPlayingObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = playbackStateObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        player.endGeneratingPlaybackNotifications()
     }
 
     func requestAuthorization() {
@@ -51,11 +78,17 @@ final class LyricManager: ObservableObject {
     }
 
     func refreshCurrentSong() {
+        pendingForceRefresh = true
         lastSongID = ""
         syncPlayback()
     }
 
     private func syncPlayback() {
+        let stateRaw = player.playbackState.rawValue
+        if playbackStateRaw != stateRaw {
+            playbackStateRaw = stateRaw
+        }
+
         guard let item = player.nowPlayingItem else {
             return
         }
@@ -64,26 +97,39 @@ final class LyricManager: ObservableObject {
         let artist = item.artist ?? ""
         let album = item.albumTitle ?? ""
         let duration = item.playbackDuration
-        let songID = "\(title)-\(artist)-\(album)"
+        let roundedDuration = duration > 0 ? Int(duration.rounded()) : 0
+        let songID = "\(title)|\(artist)|\(album)|\(roundedDuration)"
 
         if songID != lastSongID && !title.isEmpty {
+            let forceRefresh = pendingForceRefresh
+            pendingForceRefresh = false
             lastSongID = songID
             requestSequence += 1
             let token = requestSequence
             let artwork = item.artwork?.image(at: CGSize(width: 160, height: 160))
-            lines = []
 
             DispatchQueue.main.async {
+                self.currentSongKey = songID
                 self.trackTitle = title
                 self.artistName = artist
+                self.lines = []
                 self.currentLyric = "正在匹配歌词..."
                 self.nextLyric = ""
                 self.currentTranslation = nil
-                self.statusMessage = "正在从网易云 / QQ / LRCLIB 获取歌词..."
+                self.statusMessage = forceRefresh
+                    ? "正在重新匹配（跳过缓存）：AMLL / 网易云 / 酷狗 / QQ..."
+                    : "正在从 AMLL / 网易云 / 酷狗 / QQ / LRCLIB 获取歌词..."
                 self.artworkImage = artwork
+                self.lyricsRevision += 1
             }
 
-            MultiSourceLyricService.shared.fetchLyrics(title: title, artist: artist, album: album, duration: duration) { [weak self] result in
+            MultiSourceLyricService.shared.fetchLyrics(
+                title: title,
+                artist: artist,
+                album: album,
+                duration: duration,
+                forceRefresh: forceRefresh
+            ) { [weak self] result in
                 guard let self = self else { return }
                 DispatchQueue.main.async {
                     guard self.requestSequence == token else { return }
@@ -103,7 +149,7 @@ final class LyricManager: ObservableObject {
             currentLyric = "暂未找到该歌曲歌词"
             nextLyric = ""
             currentTranslation = nil
-            statusMessage = "网易云 / QQ / LRCLIB 均未找到时间轴歌词"
+            statusMessage = "AMLL / 网易云 / 酷狗 / QQ / LRCLIB 均未找到时间轴歌词"
             return
         }
 
@@ -114,15 +160,17 @@ final class LyricManager: ObservableObject {
         switch result.translationSource {
         case .human:
             transHint = "人工翻译"
+        case .hybrid:
+            transHint = "人工+机翻补全"
         case .machine:
             transHint = "机翻兜底"
         case .none:
             if result.lines.isEmpty {
                 transHint = "无翻译(未获取到歌词)"
-            } else if LyricLanguageDetector.isChinese(result.lines.map { $0.text }.joined(separator: " ")) {
+            } else if LyricLanguageDetector.isChinese(lines: result.lines) {
                 transHint = "无翻译(中文歌曲)"
             } else {
-                transHint = "无翻译(人工翻译不足，机翻兜底中)"
+                transHint = "翻译补全中..."
             }
         }
         let displaySource = result.source
@@ -135,7 +183,8 @@ final class LyricManager: ObservableObject {
 
     private func updateDisplay(at now: TimeInterval) {
         guard !lines.isEmpty else { return }
-        if let activeIndex = lines.lastIndex(where: { $0.startTime <= now }) {
+        let safeNow = now.isNaN ? 0 : max(0, now)
+        if let activeIndex = lines.lastIndex(where: { $0.startTime <= safeNow }) {
             let line = lines[activeIndex]
             let upcoming = activeIndex + 1 < lines.count ? lines[activeIndex + 1].text : ""
             if currentLyric != line.text { currentLyric = line.text }

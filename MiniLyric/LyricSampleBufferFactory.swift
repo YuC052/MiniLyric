@@ -16,7 +16,7 @@ final class MeasuredTextBlock {
         self.textContainer = NSTextContainer(size: CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
         self.textContainer.lineFragmentPadding = 0
         self.textContainer.maximumNumberOfLines = maxLineCount
-        self.textContainer.lineBreakMode = maxLineCount == 1 ? .byTruncatingTail : .byWordWrapping
+        self.textContainer.lineBreakMode = maxLineCount > 0 ? .byTruncatingTail : .byWordWrapping
 
         self.layoutManager.addTextContainer(self.textContainer)
         self.textStorage.addLayoutManager(self.layoutManager)
@@ -36,6 +36,8 @@ struct LyricLayoutResult {
     let verticalPadding: CGFloat
     let maxWidth: CGFloat
     let maxContentHeight: CGFloat
+    let lineSpacing: CGFloat
+    let mainMaxLineCount: Int
     let mainFont: UIFont
     let mainFontSize: CGFloat
     let transFont: UIFont
@@ -82,12 +84,13 @@ enum LyricSampleBufferFactory {
         fontSize: CGFloat,
         weight: UIFont.Weight,
         color: UIColor,
-        maxLineCount: Int
+        maxLineCount: Int,
+        lineSpacing: CGFloat = 2
     ) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .left
-        paragraph.lineBreakMode = maxLineCount == 1 ? .byTruncatingTail : .byWordWrapping
-        paragraph.lineSpacing = 2
+        paragraph.lineBreakMode = maxLineCount > 0 ? .byTruncatingTail : .byWordWrapping
+        paragraph.lineSpacing = lineSpacing
         let attributes: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: fontSize, weight: weight),
             .foregroundColor: color,
@@ -102,9 +105,17 @@ enum LyricSampleBufferFactory {
         weight: UIFont.Weight,
         color: UIColor,
         maxWidth: CGFloat,
-        maxLineCount: Int
+        maxLineCount: Int,
+        lineSpacing: CGFloat = 2
     ) -> MeasuredTextBlock {
-        let attributed = makeAttributedText(text, fontSize: fontSize, weight: weight, color: color, maxLineCount: maxLineCount)
+        let attributed = makeAttributedText(
+            text,
+            fontSize: fontSize,
+            weight: weight,
+            color: color,
+            maxLineCount: maxLineCount,
+            lineSpacing: lineSpacing
+        )
         return MeasuredTextBlock(attributedString: attributed, maxWidth: maxWidth, maxLineCount: maxLineCount)
     }
 
@@ -117,7 +128,8 @@ enum LyricSampleBufferFactory {
         previousLine: LyricLine? = nil,
         rawT: CGFloat = 1.0,
         isSequentialAdvance: Bool = true,
-        background: CGImage?
+        background: CGImage?,
+        placeholderText: String? = nil
     ) -> CMSampleBuffer? {
         let width = canvasWidth
         let height = canvasHeight
@@ -192,19 +204,22 @@ enum LyricSampleBufferFactory {
             displayText = trimmedCurrent
         } else if nextLine != nil || !nextTextRaw.isEmpty {
             displayText = "♪ 前奏"
+        } else if let placeholder = placeholderText, !placeholder.isEmpty {
+            displayText = placeholder
         } else {
-            displayText = "MiniLyric 渲染正常 · 等待歌词..."
+            displayText = "MiniLyric · 等待歌词..."
         }
 
         let trimmedTranslation = translation?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let displayTranslation: String? = trimmedTranslation.isEmpty ? nil : trimmedTranslation
         let displayNext: String? = nextTextRaw.isEmpty ? nil : nextTextRaw
 
+        let canvasSize = CGSize(width: width, height: height)
         let layout = computeAdaptiveLayout(
             mainText: displayText,
             translation: displayTranslation,
             nextText: displayNext,
-            canvasSize: CGSize(width: width, height: height)
+            canvasSize: canvasSize
         )
 
         let clampedProgress = min(max(progress, 0.0), 1.0)
@@ -254,39 +269,28 @@ enum LyricSampleBufferFactory {
             nextAlpha = eased
         }
 
-        // 1. Previous line gracefully exits (only while rawT < 1)
+        // 1. Previous line gracefully exits using its own adaptive layout to avoid size jumps/overlaps
         if clampedRawT < 1.0, let previousLine = previousLine, outAlpha > 0.001 {
-            if let context = UIGraphicsGetCurrentContext() {
+            let previousMainText = previousLine.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !previousMainText.isEmpty, let context = UIGraphicsGetCurrentContext() {
+                let prevTrans = previousLine.translation?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let prevLayout = computeAdaptiveLayout(
+                    mainText: previousMainText,
+                    translation: (prevTrans?.isEmpty == false) ? prevTrans : nil,
+                    nextText: nil,
+                    canvasSize: canvasSize
+                )
                 context.saveGState()
                 context.translateBy(x: 0, y: outOffsetY)
                 context.setAlpha(outAlpha)
-                let previousMainText = previousLine.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !previousMainText.isEmpty {
-                    let previousMainBlock = makeBlock(
-                        previousMainText,
-                        fontSize: layout.mainFontSize,
-                        weight: .bold,
-                        color: .white,
-                        maxWidth: layout.maxWidth,
-                        maxLineCount: 0
-                    )
-                    previousMainBlock.layoutManager.drawGlyphs(
-                        forGlyphRange: previousMainBlock.layoutManager.glyphRange(for: previousMainBlock.textContainer),
-                        at: CGPoint(x: layout.horizontalPadding, y: layout.mainOriginY)
-                    )
-                }
-                if let previousTranslation = previousLine.translation?.trimmingCharacters(in: .whitespacesAndNewlines), !previousTranslation.isEmpty {
-                    let previousTransBlock = makeBlock(
-                        previousTranslation,
-                        fontSize: layout.transFontSize,
-                        weight: .medium,
-                        color: UIColor.white.withAlphaComponent(0.72),
-                        maxWidth: layout.maxWidth,
-                        maxLineCount: 0
-                    )
-                    previousTransBlock.layoutManager.drawGlyphs(
-                        forGlyphRange: previousTransBlock.layoutManager.glyphRange(for: previousTransBlock.textContainer),
-                        at: CGPoint(x: layout.horizontalPadding, y: layout.transOriginY)
+                prevLayout.mainBlock.layoutManager.drawGlyphs(
+                    forGlyphRange: prevLayout.mainBlock.layoutManager.glyphRange(for: prevLayout.mainBlock.textContainer),
+                    at: CGPoint(x: prevLayout.horizontalPadding, y: prevLayout.mainOriginY)
+                )
+                if let prevTransBlock = prevLayout.transBlock, prevLayout.hasTranslation {
+                    prevTransBlock.layoutManager.drawGlyphs(
+                        forGlyphRange: prevTransBlock.layoutManager.glyphRange(for: prevTransBlock.textContainer),
+                        at: CGPoint(x: prevLayout.horizontalPadding, y: prevLayout.transOriginY)
                     )
                 }
                 context.restoreGState()
@@ -312,7 +316,8 @@ enum LyricSampleBufferFactory {
                     weight: .bold,
                     color: UIColor.white.withAlphaComponent(0.36),
                     maxWidth: layout.maxWidth,
-                    maxLineCount: 0
+                    maxLineCount: layout.mainMaxLineCount,
+                    lineSpacing: layout.lineSpacing
                 )
                 dimBlock.layoutManager.drawGlyphs(
                     forGlyphRange: dimBlock.layoutManager.glyphRange(for: dimBlock.textContainer),
@@ -330,7 +335,7 @@ enum LyricSampleBufferFactory {
                     highlightImage.draw(at: CGPoint(x: mainOrigin.x - 8.0, y: mainOrigin.y - 8.0))
                 }
             } else {
-                // Scheme A: ordinary line-only LRC lights up the whole line immediately, no fake sweep
+                // Scheme A: ordinary line-only LRC lights up the whole line immediately
                 let mainBlock = layout.mainBlock
                 context.setShadow(offset: .zero, blur: 6, color: UIColor.white.withAlphaComponent(0.30).cgColor)
                 mainBlock.layoutManager.drawGlyphs(
@@ -420,12 +425,15 @@ enum LyricSampleBufferFactory {
             let layoutManager = block.layoutManager
             let container = block.textContainer
             layoutManager.ensureLayout(for: container)
+            let totalGlyphs = layoutManager.numberOfGlyphs
+            guard totalGlyphs > 0 else { return }
             let glyphRangeAll = layoutManager.glyphRange(for: container)
             let origin = CGPoint(x: padding, y: padding)
             let utf16Length = block.textStorage.length
             let sweepChars = min(max(sweepCharPosition, 0.0), Double(utf16Length))
 
             layoutManager.enumerateLineFragments(forGlyphRange: glyphRangeAll) { _, lineUsedRect, _, glyphRange, _ in
+                guard glyphRange.length > 0 else { return }
                 let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
                 let lineStartChar = charRange.location
                 let lineEndChar = charRange.location + charRange.length
@@ -439,10 +447,23 @@ enum LyricSampleBufferFactory {
                 } else if sweepChars > Double(lineStartChar), charRange.length > 0 {
                     let rawLocal = Int(floor(sweepChars)) - lineStartChar
                     let localChar = max(0, min(charRange.length - 1, rawLocal))
-                    let glyphAt = layoutManager.glyphIndexForCharacter(at: lineStartChar + localChar)
+                    let charIndex = min(max(0, lineStartChar + localChar), max(0, utf16Length - 1))
+                    let rawGlyph = layoutManager.glyphIndexForCharacter(at: charIndex)
+                    let minGlyph = glyphRange.location
+                    let maxGlyph = min(totalGlyphs - 1, glyphRange.location + glyphRange.length - 1)
+                    guard minGlyph <= maxGlyph else { return }
+                    let glyphAt = max(minGlyph, min(maxGlyph, rawGlyph))
                     let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphAt, length: 1), in: container)
                     let fractional = CGFloat(sweepChars - floor(sweepChars))
-                    let sweepX = origin.x + glyphRect.minX + glyphRect.width * fractional
+                    let sweepX: CGFloat
+                    if glyphRect.width > 0.01 {
+                        sweepX = origin.x + glyphRect.minX + glyphRect.width * fractional
+                    } else if glyphRect.minX > 0.01 {
+                        sweepX = origin.x + glyphRect.minX
+                    } else {
+                        // Trailing space or zero-width glyph at line end
+                        sweepX = lineRect.maxX
+                    }
 
                     context.saveGState()
                     context.clip(to: lineRect.insetBy(dx: -8, dy: -8))
@@ -485,6 +506,10 @@ enum LyricSampleBufferFactory {
             if currentTime < word.startTime {
                 return charOffset
             }
+            if word.duration <= 0.001 {
+                charOffset += chars
+                continue
+            }
             if currentTime < word.endTime {
                 let duration = max(word.duration, 0.01)
                 let fraction = min(max((currentTime - word.startTime) / duration, 0.0), 1.0)
@@ -501,83 +526,158 @@ enum LyricSampleBufferFactory {
         nextText: String?,
         canvasSize: CGSize = CGSize(width: canvasWidth, height: canvasHeight)
     ) -> LyricLayoutResult {
-        let horizontalPadding: CGFloat = 26
-        let verticalPadding: CGFloat = 16
+        let horizontalPadding: CGFloat = 24
         let maxWidth = max(1, canvasSize.width - horizontalPadding * 2)
-        let maxContentHeight = max(1, canvasSize.height - verticalPadding * 2)
 
         let trimmedTrans = translation?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hasTranslation = !trimmedTrans.isEmpty
         let trimmedNext = nextText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var showNextLine = !trimmedNext.isEmpty
 
-        func mainHeightForSize(_ size: CGFloat) -> CGFloat {
-            return makeBlock(mainText, fontSize: size, weight: .bold, color: .white, maxWidth: maxWidth, maxLineCount: 0).size.height
-        }
-        func transHeightForMainSize(_ size: CGFloat) -> CGFloat {
-            guard hasTranslation else { return 0 }
-            let transSize = max(12, (size * 0.62).rounded())
-            return makeBlock(trimmedTrans, fontSize: transSize, weight: .medium, color: .white, maxWidth: maxWidth, maxLineCount: 0).size.height
-        }
-        func nextHeightForMainSize(_ size: CGFloat) -> CGFloat {
-            guard showNextLine else { return 0 }
-            let nextSize = max(12, (size * 0.54).rounded())
-            return makeBlock(trimmedNext, fontSize: nextSize, weight: .semibold, color: .white, maxWidth: maxWidth, maxLineCount: 1).size.height
-        }
-        func totalHeightForMainSize(_ size: CGFloat) -> CGFloat {
-            let mainHeight = mainHeightForSize(size)
-            let transHeight = transHeightForMainSize(size)
-            let nextHeight = nextHeightForMainSize(size)
-            let gapMainToTrans = max(6, (size * 0.18).rounded())
-            let gapToNext = max(12, (size * 0.36).rounded())
-            return mainHeight
-                + (hasTranslation ? gapMainToTrans + transHeight : 0)
-                + (showNextLine ? gapToNext + nextHeight : 0)
+        func measureTotal(
+            mainSize: CGFloat,
+            transSize: CGFloat,
+            nextSize: CGFloat,
+            lineSpacing: CGFloat,
+            gapMainToTrans: CGFloat,
+            gapToNext: CGFloat,
+            includeNext: Bool
+        ) -> CGFloat {
+            let mainH = makeBlock(mainText, fontSize: mainSize, weight: .bold, color: .white, maxWidth: maxWidth, maxLineCount: 0, lineSpacing: lineSpacing).size.height
+            let transH = hasTranslation
+                ? makeBlock(trimmedTrans, fontSize: transSize, weight: .medium, color: .white, maxWidth: maxWidth, maxLineCount: 0, lineSpacing: lineSpacing).size.height
+                : 0
+            let nextH = includeNext
+                ? makeBlock(trimmedNext, fontSize: nextSize, weight: .semibold, color: .white, maxWidth: maxWidth, maxLineCount: 1, lineSpacing: lineSpacing).size.height
+                : 0
+            return mainH
+                + (hasTranslation ? gapMainToTrans + transH : 0)
+                + (includeNext ? gapToNext + nextH : 0)
         }
 
         var chosenSize: CGFloat = 48
+        var chosenTransSize: CGFloat = 30
+        var chosenLineSpacing: CGFloat = 2
+        var verticalPadding: CGFloat = 16
+        var gapMainToTrans: CGFloat = 8
+        var gapToNext: CGFloat = 16
         var found = false
+
+        // Pass 1: Fit main + translation + next line preview
         var candidate: CGFloat = 48
-        while candidate >= 32 {
-            if totalHeightForMainSize(candidate) <= maxContentHeight {
+        while candidate >= 30 {
+            let transSize = max(12, (candidate * 0.62).rounded())
+            let nextSize = max(12, (candidate * 0.54).rounded())
+            let gapT = max(6, (candidate * 0.18).rounded())
+            let gapN = max(12, (candidate * 0.36).rounded())
+            let maxH = max(1, canvasSize.height - verticalPadding * 2)
+            if measureTotal(mainSize: candidate, transSize: transSize, nextSize: nextSize, lineSpacing: 2, gapMainToTrans: gapT, gapToNext: gapN, includeNext: showNextLine) <= maxH {
                 chosenSize = candidate
+                chosenTransSize = transSize
+                chosenLineSpacing = 2
+                gapMainToTrans = gapT
+                gapToNext = gapN
                 found = true
                 break
             }
             candidate -= 2
         }
 
+        // Pass 2: Hide next line preview, shrink down to 14pt main / 11pt translation with tighter spacing
         if !found {
             showNextLine = false
             candidate = 36
-            while candidate >= 18 {
-                if totalHeightForMainSize(candidate) <= maxContentHeight {
+            while candidate >= 14 {
+                let compact = candidate <= 18
+                let vPad: CGFloat = compact ? 10 : 14
+                let lSpace: CGFloat = compact ? 1 : 2
+                let transSize = max(11, (candidate * 0.64).rounded())
+                let gapT: CGFloat = compact ? 4 : max(6, (candidate * 0.18).rounded())
+                let maxH = max(1, canvasSize.height - vPad * 2)
+                if measureTotal(mainSize: candidate, transSize: transSize, nextSize: 12, lineSpacing: lSpace, gapMainToTrans: gapT, gapToNext: 0, includeNext: false) <= maxH {
                     chosenSize = candidate
+                    chosenTransSize = transSize
+                    chosenLineSpacing = lSpace
+                    verticalPadding = vPad
+                    gapMainToTrans = gapT
                     found = true
                     break
                 }
                 candidate -= 2
             }
-            if !found {
-                chosenSize = 18
+        }
+
+        var mainMaxLines = 0
+        var transMaxLines = 0
+
+        // Pass 3: Hard overflow guard for extreme marathon lines (guarantees translation never clips off-canvas)
+        if !found {
+            showNextLine = false
+            chosenSize = 14
+            chosenTransSize = 11
+            chosenLineSpacing = 1
+            verticalPadding = 8
+            gapMainToTrans = 4
+            let maxH = max(1, canvasSize.height - verticalPadding * 2)
+
+            if hasTranslation {
+                let singleMainLineH = max(16, makeBlock("Ag", fontSize: chosenSize, weight: .bold, color: .white, maxWidth: maxWidth, maxLineCount: 1, lineSpacing: chosenLineSpacing).size.height)
+                let fullTransH = makeBlock(trimmedTrans, fontSize: chosenTransSize, weight: .medium, color: .white, maxWidth: maxWidth, maxLineCount: 0, lineSpacing: chosenLineSpacing).size.height
+                let cappedTransBlock = makeBlock(trimmedTrans, fontSize: chosenTransSize, weight: .medium, color: .white, maxWidth: maxWidth, maxLineCount: 4, lineSpacing: chosenLineSpacing)
+                let reservedTransH: CGFloat
+                if fullTransH <= maxH * 0.45 {
+                    reservedTransH = fullTransH
+                    transMaxLines = 0
+                } else {
+                    reservedTransH = min(cappedTransBlock.size.height, maxH * 0.45)
+                    transMaxLines = 4
+                }
+                let remainingForMain = max(singleMainLineH, maxH - gapMainToTrans - reservedTransH)
+                mainMaxLines = max(2, Int(floor(remainingForMain / (singleMainLineH + chosenLineSpacing))))
+            } else {
+                let singleMainLineH = max(16, makeBlock("Ag", fontSize: chosenSize, weight: .bold, color: .white, maxWidth: maxWidth, maxLineCount: 1, lineSpacing: chosenLineSpacing).size.height)
+                mainMaxLines = max(3, Int(floor(maxH / (singleMainLineH + chosenLineSpacing))))
             }
         }
 
+        let maxContentHeight = max(1, canvasSize.height - verticalPadding * 2)
         let mainFontSize = chosenSize
-        let transFontSize = max(12, (mainFontSize * 0.62).rounded())
+        let transFontSize = chosenTransSize
         let nextFontSize = max(12, (mainFontSize * 0.54).rounded())
         let mainFont = UIFont.systemFont(ofSize: mainFontSize, weight: .bold)
         let transFont = UIFont.systemFont(ofSize: transFontSize, weight: .medium)
         let nextFont = UIFont.systemFont(ofSize: nextFontSize, weight: .semibold)
-        let gapMainToTrans = max(6, (mainFontSize * 0.18).rounded())
-        let gapToNext = max(12, (mainFontSize * 0.36).rounded())
 
-        let mainBlock = makeBlock(mainText, fontSize: mainFontSize, weight: .bold, color: .white, maxWidth: maxWidth, maxLineCount: 0)
+        let mainBlock = makeBlock(
+            mainText,
+            fontSize: mainFontSize,
+            weight: .bold,
+            color: .white,
+            maxWidth: maxWidth,
+            maxLineCount: mainMaxLines,
+            lineSpacing: chosenLineSpacing
+        )
         let transBlock: MeasuredTextBlock? = hasTranslation
-            ? makeBlock(trimmedTrans, fontSize: transFontSize, weight: .medium, color: UIColor.white.withAlphaComponent(0.72), maxWidth: maxWidth, maxLineCount: 0)
+            ? makeBlock(
+                trimmedTrans,
+                fontSize: transFontSize,
+                weight: .medium,
+                color: UIColor.white.withAlphaComponent(0.76),
+                maxWidth: maxWidth,
+                maxLineCount: transMaxLines,
+                lineSpacing: chosenLineSpacing
+            )
             : nil
         let nextBlock: MeasuredTextBlock? = showNextLine
-            ? makeBlock(trimmedNext, fontSize: nextFontSize, weight: .semibold, color: UIColor.white.withAlphaComponent(0.28), maxWidth: maxWidth, maxLineCount: 1)
+            ? makeBlock(
+                trimmedNext,
+                fontSize: nextFontSize,
+                weight: .semibold,
+                color: UIColor.white.withAlphaComponent(0.28),
+                maxWidth: maxWidth,
+                maxLineCount: 1,
+                lineSpacing: chosenLineSpacing
+            )
             : nil
 
         let mainHeight = mainBlock.size.height
@@ -589,7 +689,10 @@ enum LyricSampleBufferFactory {
             + (showNextLine ? gapToNext + nextHeight : 0)
         let idealStartY = floor((canvasSize.height - totalHeight) / 2.0)
         let mainOriginY = max(verticalPadding, idealStartY)
-        let transOriginY = mainOriginY + mainHeight + gapMainToTrans
+        let transOriginY = min(
+            canvasSize.height - verticalPadding - transHeight,
+            mainOriginY + mainHeight + gapMainToTrans
+        )
         let nextBaseY = hasTranslation ? transOriginY + transHeight : mainOriginY + mainHeight
         let nextOriginY = nextBaseY + gapToNext
 
@@ -602,6 +705,8 @@ enum LyricSampleBufferFactory {
             verticalPadding: verticalPadding,
             maxWidth: maxWidth,
             maxContentHeight: maxContentHeight,
+            lineSpacing: chosenLineSpacing,
+            mainMaxLineCount: mainMaxLines,
             mainFont: mainFont,
             mainFontSize: mainFontSize,
             transFont: transFont,

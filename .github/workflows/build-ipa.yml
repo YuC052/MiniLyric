@@ -13,6 +13,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Run Swift parser & normalizer verification tests
+        run: |
+          swiftc \
+            MiniLyric/LyricModels.swift \
+            MiniLyric/LyricWordProviders.swift \
+            MiniLyric/LyricTranslator.swift \
+            MiniLyric/MultiSourceLyricService.swift \
+            scripts/verify_parsers.swift \
+            -o /tmp/verify_parsers
+          /tmp/verify_parsers
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

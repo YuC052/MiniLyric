@@ -119,10 +119,14 @@ struct ContentView: View {
         .background(
             PiPHostView { layer in
                 pipRenderer.attach(displayLayer: layer)
-                pipRenderer.setLyrics(lyricManager.lines)
+                pipRenderer.setLyrics(
+                    lyricManager.lines,
+                    songKey: lyricManager.currentSongKey,
+                    placeholderText: lyricManager.lines.isEmpty ? lyricManager.currentLyric : nil
+                )
                 pipRenderer.updateArtwork(
                     lyricManager.artworkImage,
-                    songKey: "\(lyricManager.trackTitle)|\(lyricManager.artistName)"
+                    songKey: lyricManager.currentSongKey
                 )
             }
             .frame(width: 300, height: 75)
@@ -130,13 +134,20 @@ struct ContentView: View {
             .allowsHitTesting(false)
         )
         .onChange(of: lyricManager.lyricsRevision) { _ in
-            pipRenderer.setLyrics(lyricManager.lines)
+            pipRenderer.setLyrics(
+                lyricManager.lines,
+                songKey: lyricManager.currentSongKey,
+                placeholderText: lyricManager.lines.isEmpty ? lyricManager.currentLyric : nil
+            )
         }
-        .onChange(of: lyricManager.trackTitle) { _ in
+        .onChange(of: lyricManager.currentSongKey) { newKey in
             pipRenderer.updateArtwork(
                 lyricManager.artworkImage,
-                songKey: "\(lyricManager.trackTitle)|\(lyricManager.artistName)"
+                songKey: newKey
             )
+        }
+        .onChange(of: lyricManager.playbackStateRaw) { _ in
+            pipRenderer.ensureRenderTimerSynced()
         }
     }
 }

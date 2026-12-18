@@ -13,12 +13,15 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     private var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
     private var lines: [LyricLine] = []
+    private var currentSongKey: String = ""
+    private var placeholderText: String? = nil
     private var artworkBackground: CGImage?
     private var artworkSongKey: String = ""
     private let player = MPMusicPlayerController.systemMusicPlayer
 
     private var renderTimer: DispatchSourceTimer?
     private var playbackObserver: NSObjectProtocol?
+    private var nowPlayingObserver: NSObjectProtocol?
     private var lastSyncedPlaybackTime: TimeInterval = 0
     private var lastSyncWallTime: CFTimeInterval = 0
     private var lastActiveLineIndex: Int?
@@ -26,6 +29,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     private var transitionStartWallTime: CFTimeInterval = 0
     private var transitionDuration: CFTimeInterval = 0.38
     private var isSequentialAdvance: Bool = true
+    private var lastStaticFrameSignature: String = ""
 
     private var pipRetryCount: Int = 0
     private var retryWorkItem: DispatchWorkItem?
@@ -33,12 +37,20 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
     override init() {
         super.init()
         setupAudioSession()
+        player.beginGeneratingPlaybackNotifications()
         playbackObserver = NotificationCenter.default.addObserver(
             forName: .MPMusicPlayerControllerPlaybackStateDidChange,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             self?.handlePlaybackStateChange()
+        }
+        nowPlayingObserver = NotificationCenter.default.addObserver(
+            forName: .MPMusicPlayerControllerNowPlayingItemDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleNowPlayingItemChange()
         }
     }
 
@@ -47,11 +59,15 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         if let observer = playbackObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = nowPlayingObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        player.endGeneratingPlaybackNotifications()
     }
 
     func attach(displayLayer: AVSampleBufferDisplayLayer) {
         if self.displayLayer === displayLayer {
-            renderCurrentFrame()
+            renderCurrentFrame(force: true)
             return
         }
 
@@ -77,28 +93,51 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         self.pipController = controller
 
-        renderCurrentFrame()
+        renderCurrentFrame(force: true)
     }
 
-    func setLyrics(_ newLines: [LyricLine]) {
-        if newLines.isEmpty {
+    func setLyrics(_ newLines: [LyricLine], songKey: String = "", placeholderText: String? = nil) {
+        let isSongSwitch = (!songKey.isEmpty && songKey != currentSongKey) || newLines.isEmpty
+        if !songKey.isEmpty {
+            currentSongKey = songKey
+        }
+        self.placeholderText = placeholderText
+        if isSongSwitch {
             previousLine = nil
             lastActiveLineIndex = nil
             transitionStartWallTime = 0
             transitionDuration = 0.38
             isSequentialAdvance = true
+            syncPlaybackTime(force: true)
         }
         lines = newLines
-        renderCurrentFrame()
+        lastStaticFrameSignature = ""
+        renderCurrentFrame(force: true)
+        ensureRenderTimerSynced()
     }
 
     func updateArtwork(_ image: UIImage?, songKey: String) {
         guard songKey != artworkSongKey || (artworkBackground == nil && image != nil) else { return }
         artworkSongKey = songKey
         artworkBackground = LyricSampleBufferFactory.makeBackgroundImage(from: image)
-        print("[PiP-V2.8] artworkBg cached=\(artworkBackground != nil) song=\(songKey)")
+        lastStaticFrameSignature = ""
+        print("[PiP-V3.0] artworkBg cached=\(artworkBackground != nil) song=\(songKey)")
         if pipController?.isPictureInPictureActive == true {
-            renderCurrentFrame()
+            renderCurrentFrame(force: true)
+        }
+    }
+
+    /// Self-healing check invoked periodically or on state updates so PiP never stays frozen after pause/resume
+    func ensureRenderTimerSynced() {
+        guard pipController?.isPictureInPictureActive == true else { return }
+        if player.playbackState == .playing {
+            if renderTimer == nil {
+                syncPlaybackTime(force: true)
+                startRenderTimerIfNeeded()
+                renderCurrentFrame(force: true)
+            }
+        } else if renderTimer != nil {
+            stopRenderTimer()
         }
     }
 
@@ -130,7 +169,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
             errorMessage = ""
             setupAudioSession()
             syncPlaybackTime(force: true)
-            renderCurrentFrame()
+            renderCurrentFrame(force: true)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 guard let self = self, let pip = self.pipController else { return }
                 self.startPiPWhenReady(pip: pip, attemptsLeft: 4)
@@ -158,20 +197,29 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
 
     private func syncPlaybackTime(force: Bool) {
         let wall = CACurrentMediaTime()
-        if force || lastSyncWallTime == 0 || wall - lastSyncWallTime >= 0.5 {
-            lastSyncedPlaybackTime = player.currentPlaybackTime
+        if force || lastSyncWallTime == 0 || wall - lastSyncWallTime >= 0.45 {
+            let reported = player.currentPlaybackTime
+            lastSyncedPlaybackTime = reported.isNaN ? 0 : max(0, reported)
             lastSyncWallTime = wall
         }
     }
 
     private func currentPlaybackTime() -> TimeInterval {
         let wall = CACurrentMediaTime()
-        if lastSyncWallTime == 0 || wall - lastSyncWallTime >= 0.5 {
-            lastSyncedPlaybackTime = player.currentPlaybackTime
+        let isPlaying = player.playbackState == .playing
+        if !isPlaying {
+            let reported = player.currentPlaybackTime
+            lastSyncedPlaybackTime = reported.isNaN ? 0 : max(0, reported)
+            lastSyncWallTime = wall
+            return lastSyncedPlaybackTime
+        }
+        if lastSyncWallTime == 0 || wall - lastSyncWallTime >= 0.45 {
+            let reported = player.currentPlaybackTime
+            lastSyncedPlaybackTime = reported.isNaN ? 0 : max(0, reported)
             lastSyncWallTime = wall
         }
         if lastSyncedPlaybackTime.isNaN { return 0 }
-        let elapsed = wall - lastSyncWallTime
+        let elapsed = max(0, wall - lastSyncWallTime)
         return max(0, lastSyncedPlaybackTime + elapsed)
     }
 
@@ -183,8 +231,20 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         if player.playbackState == .playing {
             syncPlaybackTime(force: true)
             startRenderTimerIfNeeded()
+            renderCurrentFrame(force: true)
         } else {
+            syncPlaybackTime(force: true)
             stopRenderTimer()
+            renderCurrentFrame(force: true)
+        }
+    }
+
+    private func handleNowPlayingItemChange() {
+        syncPlaybackTime(force: true)
+        lastStaticFrameSignature = ""
+        if pipController?.isPictureInPictureActive == true {
+            renderCurrentFrame(force: true)
+            ensureRenderTimerSynced()
         }
     }
 
@@ -214,7 +274,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
             stopRenderTimer()
             return
         }
-        renderCurrentFrame()
+        renderCurrentFrame(force: false)
     }
 
     private func wordSweepPosition(for line: LyricLine, at time: TimeInterval) -> Double? {
@@ -222,10 +282,10 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         return LyricSampleBufferFactory.computeWordSweepCharPosition(words: words, currentTime: time)
     }
 
-    private func renderCurrentFrame() {
+    private func renderCurrentFrame(force: Bool = false) {
         if !Thread.isMainThread {
             DispatchQueue.main.async { [weak self] in
-                self?.renderCurrentFrame()
+                self?.renderCurrentFrame(force: force)
             }
             return
         }
@@ -255,7 +315,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
 
         let elapsed = now - transitionStartWallTime
         let rawT: CGFloat
-        if transitionDuration > 0 {
+        if transitionDuration > 0 && transitionStartWallTime > 0 {
             rawT = min(max(CGFloat(elapsed / transitionDuration), 0.0), 1.0)
         } else {
             rawT = 1.0
@@ -270,6 +330,17 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
         }
         let wordSweep: Double? = currentLine.flatMap { wordSweepPosition(for: $0, at: time) }
 
+        // Skip redundant pixel buffer allocations on static frames (line-only lyrics or finished sweep)
+        if !force && rawT >= 1.0 && wordSweep == nil {
+            let signature = "\(activeIndex ?? -1)|\(currentLine?.text ?? "")|\(currentLine?.translation ?? "")|\(nextLine?.text ?? "")|\(placeholderText ?? "")|\(artworkSongKey)"
+            if signature == lastStaticFrameSignature {
+                return
+            }
+            lastStaticFrameSignature = signature
+        } else {
+            lastStaticFrameSignature = ""
+        }
+
         guard let sampleBuffer = LyricSampleBufferFactory.makeSampleBuffer(
             currentLine: currentLine,
             nextLine: nextLine,
@@ -279,7 +350,8 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
             previousLine: previousLine,
             rawT: rawT,
             isSequentialAdvance: isSequentialAdvance,
-            background: artworkBackground
+            background: artworkBackground,
+            placeholderText: placeholderText
         ) else { return }
 
         if layer.status == .failed {
@@ -307,7 +379,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
         logDelegateEvent("didTransitionToRenderSize", size: newRenderSize)
-        renderCurrentFrame()
+        renderCurrentFrame(force: true)
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
@@ -324,7 +396,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
             self.errorMessage = ""
             self.logDelegateEvent("didStartPictureInPicture")
             self.syncPlaybackTime(force: true)
-            self.renderCurrentFrame()
+            self.renderCurrentFrame(force: true)
             self.startRenderTimerIfNeeded()
         }
     }
@@ -349,7 +421,7 @@ final class PiPRenderer: NSObject, ObservableObject, AVPictureInPictureSampleBuf
                     guard let self = self, let pip = self.pipController else { return }
                     self.setupAudioSession()
                     self.syncPlaybackTime(force: true)
-                    self.renderCurrentFrame()
+                    self.renderCurrentFrame(force: true)
                     self.startPiPWhenReady(pip: pip, attemptsLeft: 2)
                 }
                 self.retryWorkItem = work

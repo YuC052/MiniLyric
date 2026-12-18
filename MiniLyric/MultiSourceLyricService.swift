@@ -19,101 +19,314 @@ final class MultiSourceLyricService {
         let translationSource: TranslationSource?
     }
 
+    private final class FetchContext {
+        private let lock = NSLock()
+        private var netEaseCache: [Int64: LyricFetchResult?] = [:]
+        private var qqCache: [String: LyricFetchResult?] = [:]
+        var kugouResult: LyricFetchResult?
+
+        func cachedNetEase(for id: Int64) -> (hit: Bool, value: LyricFetchResult?) {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = netEaseCache[id] {
+                return (true, existing)
+            }
+            return (false, nil)
+        }
+
+        func storeNetEase(_ value: LyricFetchResult?, for id: Int64) {
+            lock.lock()
+            netEaseCache[id] = value
+            lock.unlock()
+        }
+
+        func cachedQQ(for mid: String) -> (hit: Bool, value: LyricFetchResult?) {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = qqCache[mid] {
+                return (true, existing)
+            }
+            return (false, nil)
+        }
+
+        func storeQQ(_ value: LyricFetchResult?, for mid: String) {
+            lock.lock()
+            qqCache[mid] = value
+            lock.unlock()
+        }
+
+        func allCachedNetEaseResults() -> [LyricFetchResult] {
+            lock.lock()
+            defer { lock.unlock() }
+            return netEaseCache.values.compactMap { $0 }
+        }
+
+        func allCachedQQResults() -> [LyricFetchResult] {
+            lock.lock()
+            defer { lock.unlock() }
+            return qqCache.values.compactMap { $0 }
+        }
+    }
+
     private var memoryCache: [String: LyricFetchResult] = [:]
+    private let cacheLock = NSLock()
     private let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
     private let lrclibUserAgent = "MiniLyric-iOS/1.0 (https://github.com/YuC052/MiniLyric)"
 
-    func fetchLyrics(title: String, artist: String, album: String, duration: TimeInterval, onUpdate: @escaping (LyricFetchResult) -> Void) {
-        let cleanTitle = TrackQueryNormalizer.cleanTitle(title)
-        let cleanArtist = TrackQueryNormalizer.cleanTitle(artist)
-        let key = "v2.8_\(artist.lowercased())|\(title.lowercased())"
+    func fetchLyrics(
+        title: String,
+        artist: String,
+        album: String,
+        duration: TimeInterval,
+        forceRefresh: Bool = false,
+        onUpdate: @escaping (LyricFetchResult) -> Void
+    ) {
+        let roundedDuration = duration > 0 ? Int(duration.rounded()) : 0
+        let key = "v3.0_\(artist.lowercased())|\(title.lowercased())|\(roundedDuration)"
 
-        if let cached = memoryCache[key] {
-            deliverCached(cached, key: key, onUpdate: onUpdate)
-            return
-        }
-        if let disk = loadDiskCache(key: key) {
-            memoryCache[key] = disk
-            deliverCached(disk, key: key, onUpdate: onUpdate)
-            return
-        }
-
-        findNetEaseSongID(title: cleanTitle, artist: cleanArtist, duration: duration) { [weak self] ncmID in
-            guard let self = self else { return }
-            self.findQQSongMid(title: cleanTitle, artist: cleanArtist, duration: duration) { [weak self] qqMid in
-                guard let self = self else { return }
-                self.resolveWordSource(title: cleanTitle, artist: cleanArtist, duration: duration, ncmID: ncmID, qqMid: qqMid) { [weak self] wordResult in
-                    guard let self = self else { return }
-                    if let wordResult = wordResult {
-                        self.supplementTranslations(result: wordResult, title: cleanTitle, artist: cleanArtist, duration: duration, ncmID: ncmID, qqMid: qqMid) { finalResult in
-                            self.finalize(result: finalResult, key: key, onUpdate: onUpdate)
-                        }
-                        return
-                    }
-                    self.resolveLineFallback(title: cleanTitle, artist: cleanArtist, album: album, duration: duration, ncmID: ncmID, qqMid: qqMid) { [weak self] lineResult in
-                        guard let self = self else { return }
-                        if let lineResult = lineResult {
-                            self.supplementTranslations(result: lineResult, title: cleanTitle, artist: cleanArtist, duration: duration, ncmID: ncmID, qqMid: qqMid) { finalResult in
-                                self.finalize(result: finalResult, key: key, onUpdate: onUpdate)
-                            }
-                        } else {
-                            self.finalize(result: LyricFetchResult(lines: [], source: "None", isWordByWord: false, hasTranslation: false), key: key, onUpdate: onUpdate)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func resolveWordSource(title: String, artist: String, duration: TimeInterval, ncmID: Int64?, qqMid: String?, completion: @escaping (LyricFetchResult?) -> Void) {
-        AMLLTTMLProvider.fetchTTML(ncmID: ncmID, qqID: qqMid) { [weak self] amll in
-            guard let self = self else { return }
-            if let amll = amll, amll.isWordByWord {
-                completion(amll)
+        if forceRefresh {
+            cacheLock.lock()
+            memoryCache.removeValue(forKey: key)
+            cacheLock.unlock()
+            removeDiskCache(key: key)
+        } else {
+            cacheLock.lock()
+            let memHit = memoryCache[key]
+            cacheLock.unlock()
+            if let cached = memHit, !cached.lines.isEmpty {
+                deliverCached(cached, key: key, onUpdate: onUpdate)
                 return
             }
-            let tryKugou: () -> Void = {
-                KugouLyricProvider.fetch(title: title, artist: artist, duration: duration) { kugou in
-                    if let kugou = kugou, kugou.isWordByWord {
-                        completion(kugou)
-                    } else {
-                        completion(nil)
-                    }
-                }
+            if let disk = loadDiskCache(key: key), !disk.lines.isEmpty {
+                cacheLock.lock()
+                memoryCache[key] = disk
+                cacheLock.unlock()
+                deliverCached(disk, key: key, onUpdate: onUpdate)
+                return
             }
-            if let ncmID = ncmID {
-                self.fetchNetEaseLyric(songID: ncmID) { netease in
-                    if let netease = netease, netease.isWordByWord {
-                        completion(netease)
+        }
+
+        let context = FetchContext()
+        let searchGroup = DispatchGroup()
+        var ncmIDs: [Int64] = []
+        var qqMids: [String] = []
+
+        searchGroup.enter()
+        findNetEaseCandidates(title: title, artist: artist, duration: duration) { ids in
+            ncmIDs = ids
+            searchGroup.leave()
+        }
+
+        searchGroup.enter()
+        findQQCandidates(title: title, artist: artist, duration: duration) { mids in
+            qqMids = mids
+            searchGroup.leave()
+        }
+
+        searchGroup.notify(queue: .main) { [weak self] in
+            guard let self = self else { return }
+            self.resolveWordSource(
+                title: title,
+                artist: artist,
+                duration: duration,
+                ncmIDs: ncmIDs,
+                qqMids: qqMids,
+                context: context
+            ) { [weak self] wordResult in
+                guard let self = self else { return }
+                if let wordResult = wordResult {
+                    self.supplementTranslations(
+                        result: wordResult,
+                        ncmIDs: ncmIDs,
+                        qqMids: qqMids,
+                        context: context
+                    ) { finalResult in
+                        self.finalize(result: finalResult, key: key, onUpdate: onUpdate)
+                    }
+                    return
+                }
+                self.resolveLineFallback(
+                    title: title,
+                    artist: artist,
+                    album: album,
+                    duration: duration,
+                    ncmIDs: ncmIDs,
+                    qqMids: qqMids,
+                    context: context
+                ) { [weak self] lineResult in
+                    guard let self = self else { return }
+                    if let lineResult = lineResult {
+                        self.supplementTranslations(
+                            result: lineResult,
+                            ncmIDs: ncmIDs,
+                            qqMids: qqMids,
+                            context: context
+                        ) { finalResult in
+                            self.finalize(result: finalResult, key: key, onUpdate: onUpdate)
+                        }
                     } else {
-                        tryKugou()
+                        self.finalize(
+                            result: LyricFetchResult(lines: [], source: "None", isWordByWord: false, hasTranslation: false),
+                            key: key,
+                            onUpdate: onUpdate
+                        )
                     }
                 }
-            } else {
-                tryKugou()
             }
         }
     }
 
-    private func resolveLineFallback(title: String, artist: String, album: String, duration: TimeInterval, ncmID: Int64?, qqMid: String?, completion: @escaping (LyricFetchResult?) -> Void) {
-        let tryQQ: () -> Void = { [weak self] in
-            guard let self = self else { return }
-            let handleQQResult: (LyricFetchResult?) -> Void = { qq in
-                if let qq = qq {
-                    completion(qq)
-                } else {
-                    self.fetchLRCLIB(title: title, artist: artist, album: album, duration: duration, completion: completion)
+    // MARK: - Word-by-word resolution (parallel AMLL + NetEase YRC + Kugou KRC)
+
+    private func resolveWordSource(
+        title: String,
+        artist: String,
+        duration: TimeInterval,
+        ncmIDs: [Int64],
+        qqMids: [String],
+        context: FetchContext,
+        completion: @escaping (LyricFetchResult?) -> Void
+    ) {
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var amllResult: LyricFetchResult?
+        var netEaseYRCResult: LyricFetchResult?
+        var kugouResult: LyricFetchResult?
+
+        if !ncmIDs.isEmpty || !qqMids.isEmpty {
+            group.enter()
+            AMLLTTMLProvider.fetchTTML(ncmIDs: ncmIDs, qqIDs: qqMids) { res in
+                lock.lock()
+                if let res = res, res.isWordByWord {
+                    amllResult = res
                 }
-            }
-            if let qqMid = qqMid, !qqMid.isEmpty {
-                self.fetchQQLyric(songMid: qqMid, completion: handleQQResult)
-            } else {
-                self.fetchQQ(title: title, artist: artist, duration: duration, completion: handleQQResult)
+                lock.unlock()
+                group.leave()
             }
         }
 
-        if let ncmID = ncmID {
-            fetchNetEaseLyric(songID: ncmID) { netease in
+        if !ncmIDs.isEmpty {
+            group.enter()
+            fetchBestNetEaseYRC(ids: Array(ncmIDs.prefix(4)), context: context) { res in
+                lock.lock()
+                netEaseYRCResult = res
+                lock.unlock()
+                group.leave()
+            }
+        }
+
+        group.enter()
+        KugouLyricProvider.fetch(title: title, artist: artist, duration: duration) { res in
+            lock.lock()
+            context.kugouResult = res
+            if let res = res, res.isWordByWord {
+                kugouResult = res
+            }
+            lock.unlock()
+            group.leave()
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self = self else {
+                completion(nil)
+                return
+            }
+            let candidates: [(priority: Int, result: LyricFetchResult)] = [
+                amllResult.map { (3, $0) },
+                netEaseYRCResult.map { (2, $0) },
+                kugouResult.map { (1, $0) }
+            ].compactMap { $0 }
+
+            guard !candidates.isEmpty else {
+                completion(nil)
+                return
+            }
+
+            let best = candidates.max { lhs, rhs in
+                let lCov = self.translationCoverage(lines: lhs.result.lines)
+                let rCov = self.translationCoverage(lines: rhs.result.lines)
+                let lScore = Double(lhs.priority) + (lCov >= 0.5 ? 2.5 : lCov * 2.0)
+                let rScore = Double(rhs.priority) + (rCov >= 0.5 ? 2.5 : rCov * 2.0)
+                return lScore < rScore
+            }
+            completion(best?.result)
+        }
+    }
+
+    private func fetchBestNetEaseYRC(ids: [Int64], context: FetchContext, completion: @escaping (LyricFetchResult?) -> Void) {
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var results: [(order: Int, result: LyricFetchResult)] = []
+
+        for (idx, id) in ids.enumerated() {
+            group.enter()
+            fetchNetEaseLyricCached(songID: id, context: context) { res in
+                if let res = res, res.isWordByWord {
+                    lock.lock()
+                    results.append((idx, res))
+                    lock.unlock()
+                }
+                group.leave()
+            }
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self = self, !results.isEmpty else {
+                completion(nil)
+                return
+            }
+            let best = results.sorted { lhs, rhs in
+                let lCov = self.translationCoverage(lines: lhs.result.lines)
+                let rCov = self.translationCoverage(lines: rhs.result.lines)
+                let lHasTrans = lCov >= 0.4
+                let rHasTrans = rCov >= 0.4
+                if lHasTrans != rHasTrans { return lHasTrans }
+                if abs(lCov - rCov) > 0.25 { return lCov > rCov }
+                return lhs.order < rhs.order
+            }.first?.result
+            completion(best)
+        }
+    }
+
+    // MARK: - Line-only fallback
+
+    private func resolveLineFallback(
+        title: String,
+        artist: String,
+        album: String,
+        duration: TimeInterval,
+        ncmIDs: [Int64],
+        qqMids: [String],
+        context: FetchContext,
+        completion: @escaping (LyricFetchResult?) -> Void
+    ) {
+        // 1. Check already-fetched NetEase LRC results first (zero extra network)
+        let cachedNCM = context.allCachedNetEaseResults().filter { !$0.lines.isEmpty }
+        if let bestNCM = cachedNCM.max(by: { translationCoverage(lines: $0.lines) < translationCoverage(lines: $1.lines) }) {
+            completion(bestNCM)
+            return
+        }
+
+        let tryLRCLIB: () -> Void = { [weak self] in
+            self?.fetchLRCLIB(title: title, artist: artist, album: album, duration: duration, completion: completion)
+        }
+
+        let tryQQ: () -> Void = { [weak self] in
+            guard let self = self, !qqMids.isEmpty else {
+                tryLRCLIB()
+                return
+            }
+            self.fetchFirstValidQQ(mids: Array(qqMids.prefix(3)), index: 0, context: context) { qq in
+                if let qq = qq, !qq.lines.isEmpty {
+                    completion(qq)
+                } else {
+                    tryLRCLIB()
+                }
+            }
+        }
+
+        if let firstNCM = ncmIDs.first {
+            fetchNetEaseLyricCached(songID: firstNCM, context: context) { netease in
                 if let netease = netease, !netease.lines.isEmpty {
                     completion(netease)
                 } else {
@@ -125,144 +338,245 @@ final class MultiSourceLyricService {
         }
     }
 
-    private func supplementTranslations(result: LyricFetchResult, title: String, artist: String, duration: TimeInterval, ncmID: Int64?, qqMid: String?, completion: @escaping (LyricFetchResult) -> Void) {
+    private func fetchFirstValidQQ(mids: [String], index: Int, context: FetchContext, completion: @escaping (LyricFetchResult?) -> Void) {
+        guard index < mids.count else {
+            completion(nil)
+            return
+        }
+        fetchQQLyricCached(songMid: mids[index], context: context) { [weak self] res in
+            if let res = res, !res.lines.isEmpty {
+                completion(res)
+            } else {
+                self?.fetchFirstValidQQ(mids: mids, index: index + 1, context: context, completion: completion)
+            }
+        }
+    }
+
+    // MARK: - Cross-provider human translation supplementation
+
+    private func supplementTranslations(
+        result: LyricFetchResult,
+        ncmIDs: [Int64],
+        qqMids: [String],
+        context: FetchContext,
+        completion: @escaping (LyricFetchResult) -> Void
+    ) {
         var lines = result.lines
-        let combinedText = lines.map { $0.text }.joined(separator: " ")
-        if lines.isEmpty || LyricLanguageDetector.isChinese(combinedText) || translationCoverage(lines: lines) >= 0.3 {
+        if lines.isEmpty || LyricLanguageDetector.isChinese(lines: lines) || translationCoverage(lines: lines) >= 0.85 {
             completion(result)
             return
         }
 
+        // First merge from any already-cached in-memory provider results (zero extra latency)
+        for ncm in context.allCachedNetEaseResults() where ncm.hasTranslation {
+            LRCUtility.mergeTranslations(from: ncm.lines, to: &lines)
+        }
+        if let kugou = context.kugouResult, kugou.hasTranslation {
+            LRCUtility.mergeTranslations(from: kugou.lines, to: &lines)
+        }
+        for qq in context.allCachedQQResults() where qq.hasTranslation {
+            LRCUtility.mergeTranslations(from: qq.lines, to: &lines)
+        }
+
         let buildResult: () -> LyricFetchResult = {
-            let hasTranslation = lines.contains { !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let hasTranslation = lines.contains { !LyricTextNormalizer.cleanLineText($0.translation ?? "").isEmpty }
             let hasWords = lines.contains { ($0.words?.isEmpty == false) }
             return LyricFetchResult(lines: lines, source: result.source, isWordByWord: hasWords, hasTranslation: hasTranslation, translationSource: .none)
         }
 
-        let tryQQTranslation: () -> Void = { [weak self] in
-            guard let self = self else { return }
-            let applyQQ: (LyricFetchResult?) -> Void = { qq in
-                if let qq = qq {
-                    LRCUtility.mergeTranslations(from: qq.lines, to: &lines)
-                }
-                completion(buildResult())
-            }
-            if let qqMid = qqMid, !qqMid.isEmpty {
-                self.fetchQQLyric(songMid: qqMid, completion: applyQQ)
-            } else {
-                self.fetchQQ(title: title, artist: artist, duration: duration, completion: applyQQ)
-            }
+        if translationCoverage(lines: lines) >= 0.85 {
+            completion(buildResult())
+            return
         }
 
-        let tryNetEaseTranslation: () -> Void = { [weak self] in
-            guard let self = self, let ncmID = ncmID else {
-                tryQQTranslation()
-                return
-            }
-            self.fetchNetEaseLyric(songID: ncmID) { netease in
-                if let netease = netease {
-                    LRCUtility.mergeTranslations(from: netease.lines, to: &lines)
-                }
-                if self.translationCoverage(lines: lines) >= 0.3 {
-                    completion(buildResult())
-                } else {
-                    tryQQTranslation()
+        // Fetch QQ & remaining NetEase translations in parallel if still incomplete
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var extraSources: [[LyricLine]] = []
+
+        for mid in qqMids.prefix(2) {
+            if !context.cachedQQ(for: mid).hit {
+                group.enter()
+                fetchQQLyricCached(songMid: mid, context: context) { qq in
+                    if let qq = qq, qq.hasTranslation {
+                        lock.lock()
+                        extraSources.append(qq.lines)
+                        lock.unlock()
+                    }
+                    group.leave()
                 }
             }
         }
 
-        if result.source.hasPrefix("NetEase") {
-            tryQQTranslation()
-        } else if result.source.hasPrefix("QQ") {
-            tryNetEaseTranslation()
-        } else {
-            tryNetEaseTranslation()
+        for id in ncmIDs.prefix(2) {
+            if !context.cachedNetEase(for: id).hit {
+                group.enter()
+                fetchNetEaseLyricCached(songID: id, context: context) { ncm in
+                    if let ncm = ncm, ncm.hasTranslation {
+                        lock.lock()
+                        extraSources.append(ncm.lines)
+                        lock.unlock()
+                    }
+                    group.leave()
+                }
+            }
+        }
+
+        group.notify(queue: .main) {
+            for sourceLines in extraSources {
+                LRCUtility.mergeTranslations(from: sourceLines, to: &lines)
+            }
+            completion(buildResult())
         }
     }
 
-    // MARK: - Finalize, language detection, translation fallback & cache
+    // MARK: - Finalize, language detection, hybrid gap-fill & cache
 
     private func translationCoverage(lines: [LyricLine]) -> Double {
-        let textLines = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !textLines.isEmpty else { return 0 }
-        let translatedCount = textLines.filter {
-            !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let contentLines = lines.filter {
+            let t = LyricTextNormalizer.cleanLineText($0.text)
+            return !t.isEmpty && !LyricLanguageDetector.isMetadataLine(t)
+        }
+        guard !contentLines.isEmpty else { return 0 }
+        let translatedCount = contentLines.filter {
+            !LyricTextNormalizer.cleanLineText($0.translation ?? "").isEmpty
         }.count
-        return Double(translatedCount) / Double(textLines.count)
+        return Double(translatedCount) / Double(contentLines.count)
+    }
+
+    private func missingTranslatableCount(lines: [LyricLine]) -> Int {
+        return lines.filter { line in
+            let text = LyricTextNormalizer.cleanLineText(line.text)
+            let trans = LyricTextNormalizer.cleanLineText(line.translation ?? "")
+            return !text.isEmpty
+                && trans.isEmpty
+                && !LyricLanguageDetector.isMetadataLine(text)
+                && !LyricLanguageDetector.isChinese(text)
+        }.count
     }
 
     private func deliverCached(_ cached: LyricFetchResult, key: String, onUpdate: @escaping (LyricFetchResult) -> Void) {
-        let combinedText = cached.lines.map { $0.text }.joined(separator: " ")
-        let isChinese = LyricLanguageDetector.isChinese(combinedText)
-        let coverage = isChinese ? 0 : translationCoverage(lines: cached.lines)
-        if cached.lines.isEmpty || isChinese || coverage >= 0.3 {
+        let isChinese = LyricLanguageDetector.isChinese(lines: cached.lines)
+        let missing = isChinese ? 0 : missingTranslatableCount(lines: cached.lines)
+        if cached.lines.isEmpty || isChinese || missing == 0 {
             DispatchQueue.main.async { onUpdate(cached) }
             return
         }
+        let baseSource = cached.source.replacingOccurrences(of: "+AutoTrans", with: "")
         let base = LyricFetchResult(
             lines: cached.lines,
-            source: cached.source.replacingOccurrences(of: "+AutoTrans", with: ""),
+            source: baseSource,
             isWordByWord: cached.isWordByWord,
             hasTranslation: cached.hasTranslation,
-            translationSource: .none
+            translationSource: cached.translationSource
         )
         finalize(result: base, key: key, onUpdate: onUpdate)
     }
 
     private func finalize(result: LyricFetchResult, key: String, onUpdate: @escaping (LyricFetchResult) -> Void) {
         var lines = result.lines
-        let combinedText = lines.map { $0.text }.joined(separator: " ")
-        let isChinese = LyricLanguageDetector.isChinese(combinedText)
+        let isChinese = LyricLanguageDetector.isChinese(lines: lines)
         if isChinese {
             for index in lines.indices {
                 lines[index].translation = nil
             }
         }
-        let coverage = isChinese ? 0 : translationCoverage(lines: lines)
-        let hasHumanTranslation = coverage >= 0.3
-        let hasTranslation = lines.contains { !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+        let initialCoverage = isChinese ? 0 : translationCoverage(lines: lines)
+        let missingCount = isChinese ? 0 : missingTranslatableCount(lines: lines)
+        let hasHuman = initialCoverage >= 0.3
+        let hasTranslation = lines.contains { !LyricTextNormalizer.cleanLineText($0.translation ?? "").isEmpty }
         let isWordByWord = lines.contains { ($0.words?.isEmpty == false) }
-        var resolved = LyricFetchResult(
+
+        let resolved = LyricFetchResult(
             lines: lines,
             source: result.source,
             isWordByWord: isWordByWord,
             hasTranslation: hasTranslation,
-            translationSource: hasHumanTranslation ? .human : .none
+            translationSource: hasHuman ? .human : .none
         )
-        let needsFallback = !isChinese && !hasHumanTranslation && !lines.isEmpty
+        let needsGapFill = !isChinese && !lines.isEmpty && missingCount > 0
 
         let wordLineCount = lines.filter { ($0.words?.isEmpty == false) }.count
-        print("[PiP-V2.8] source=\(resolved.source) lines=\(lines.count) wordLines=\(wordLineCount) translation=\(resolved.translationSource.rawValue) isChinese=\(isChinese) fallback=\(needsFallback)")
+        print("[PiP-V3.0] source=\(resolved.source) lines=\(lines.count) wordLines=\(wordLineCount) humanCov=\(String(format: "%.0f%%", initialCoverage * 100)) missing=\(missingCount) isChinese=\(isChinese)")
 
-        saveDiskCache(resolved, key: key)
-        memoryCache[key] = resolved
+        // Never cache empty results so transient network errors do not poison future lookups
+        if !lines.isEmpty {
+            saveDiskCache(resolved, key: key)
+            cacheLock.lock()
+            memoryCache[key] = resolved
+            cacheLock.unlock()
+        }
         DispatchQueue.main.async { onUpdate(resolved) }
 
-        guard needsFallback else { return }
-        translateLines(lines) { [weak self] translatedLines in
+        guard needsGapFill else { return }
+        LyricTranslator.shared.translateMissingLines(lines) { [weak self] translatedLines in
             guard let self = self else { return }
-            let updatedHasTranslation = translatedLines.contains { !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let updatedHasTranslation = translatedLines.contains { !LyricTextNormalizer.cleanLineText($0.translation ?? "").isEmpty }
+            let newMissing = self.missingTranslatableCount(lines: translatedLines)
+            let filledAny = newMissing < missingCount
+
+            let finalTransSource: TranslationSource
+            if !updatedHasTranslation {
+                finalTransSource = .none
+            } else if hasHuman && filledAny {
+                finalTransSource = .hybrid
+            } else if hasHuman {
+                finalTransSource = .human
+            } else {
+                finalTransSource = .machine
+            }
+
+            let updatedSource = filledAny && !resolved.source.contains("+AutoTrans")
+                ? resolved.source + "+AutoTrans"
+                : resolved.source
+
             let updated = LyricFetchResult(
                 lines: translatedLines,
-                source: resolved.source + "+AutoTrans",
+                source: updatedSource,
                 isWordByWord: resolved.isWordByWord,
                 hasTranslation: updatedHasTranslation,
-                translationSource: updatedHasTranslation ? .machine : .none
+                translationSource: finalTransSource
             )
             self.saveDiskCache(updated, key: key)
+            self.cacheLock.lock()
             self.memoryCache[key] = updated
+            self.cacheLock.unlock()
             DispatchQueue.main.async { onUpdate(updated) }
         }
     }
 
-    // MARK: - NetEase
+    // MARK: - NetEase (multi-candidate search + lyric v1)
 
-    private func findNetEaseSongID(title: String, artist: String, duration: TimeInterval, completion: @escaping (Int64?) -> Void) {
-        let firstQuery = [title, artist].filter { !$0.isEmpty }.joined(separator: " ")
-        let selectFromSongs: ([[String: Any]]) -> Int64? = { [weak self] songs in
-            guard let self = self else { return nil }
-            var bestID: Int64?
-            var bestScore = -Double.greatestFiniteMagnitude
+    private func findNetEaseCandidates(title: String, artist: String, duration: TimeInterval, completion: @escaping ([Int64]) -> Void) {
+        let queries = TrackQueryNormalizer.searchQueries(title: title, artist: artist)
+            .map { [$0.title, $0.artist].filter { !$0.isEmpty }.joined(separator: " ") }
+        searchNetEaseLadder(queries: queries, index: 0, wantedTitle: title, wantedArtist: artist, duration: duration, collected: [:], completion: completion)
+    }
+
+    private func searchNetEaseLadder(
+        queries: [String],
+        index: Int,
+        wantedTitle: String,
+        wantedArtist: String,
+        duration: TimeInterval,
+        collected: [Int64: Double],
+        completion: @escaping ([Int64]) -> Void
+    ) {
+        let sorted = collected
+            .filter { $0.value >= TrackQueryNormalizer.minimumAcceptableScore }
+            .sorted { $0.value > $1.value }
+        if index >= queries.count || (sorted.count >= 3 && (sorted.first?.value ?? 0) >= 3.8) {
+            completion(sorted.prefix(5).map { $0.key })
+            return
+        }
+
+        searchNetEase(query: queries[index]) { [weak self] songs in
+            guard let self = self else {
+                completion(sorted.prefix(5).map { $0.key })
+                return
+            }
+            var updated = collected
             for song in songs {
                 guard let songID = self.asInt64(song["id"]) else { continue }
                 let name = song["name"] as? String ?? ""
@@ -273,28 +587,27 @@ final class MultiSourceLyricService {
                 if durationMs > 0 {
                     candidateDuration = durationMs > 100 ? durationMs / 1000.0 : durationMs
                 }
-                let score = TrackQueryNormalizer.score(title: name, artist: artists, duration: candidateDuration, wantedTitle: title, wantedArtist: artist, wantedDuration: duration)
-                if score > bestScore {
-                    bestScore = score
-                    bestID = songID
+                let score = TrackQueryNormalizer.score(
+                    title: name,
+                    artist: artists,
+                    duration: candidateDuration,
+                    wantedTitle: wantedTitle,
+                    wantedArtist: wantedArtist,
+                    wantedDuration: duration
+                )
+                if score > (updated[songID] ?? -Double.greatestFiniteMagnitude) {
+                    updated[songID] = score
                 }
             }
-            return bestID
-        }
-
-        searchNetEase(query: firstQuery) { [weak self] songs in
-            guard let self = self else { return }
-            if let songID = selectFromSongs(songs) {
-                completion(songID)
-                return
-            }
-            if !title.isEmpty && firstQuery != title {
-                self.searchNetEase(query: title) { fallbackSongs in
-                    completion(selectFromSongs(fallbackSongs))
-                }
-            } else {
-                completion(nil)
-            }
+            self.searchNetEaseLadder(
+                queries: queries,
+                index: index + 1,
+                wantedTitle: wantedTitle,
+                wantedArtist: wantedArtist,
+                duration: duration,
+                collected: updated,
+                completion: completion
+            )
         }
     }
 
@@ -303,7 +616,7 @@ final class MultiSourceLyricService {
         components.queryItems = [
             URLQueryItem(name: "s", value: query),
             URLQueryItem(name: "type", value: "1"),
-            URLQueryItem(name: "limit", value: "8"),
+            URLQueryItem(name: "limit", value: "12"),
             URLQueryItem(name: "offset", value: "0")
         ]
         let body = components.percentEncodedQuery ?? ""
@@ -328,7 +641,7 @@ final class MultiSourceLyricService {
             getComponents?.queryItems = [
                 URLQueryItem(name: "s", value: query),
                 URLQueryItem(name: "type", value: "1"),
-                URLQueryItem(name: "limit", value: "8")
+                URLQueryItem(name: "limit", value: "12")
             ]
             guard let getURL = getComponents?.url else {
                 completion([])
@@ -373,12 +686,24 @@ final class MultiSourceLyricService {
             tryFallback()
             return
         }
-        requestJSON(url: url, headers: headers) { [weak self] json, _ in
+        requestJSON(url: url, headers: headers) { json, _ in
             if let root = json as? [String: Any], root["yrc"] != nil || root["lrc"] != nil {
                 completion(root)
             } else {
                 tryFallback()
             }
+        }
+    }
+
+    private func fetchNetEaseLyricCached(songID: Int64, context: FetchContext, completion: @escaping (LyricFetchResult?) -> Void) {
+        let cached = context.cachedNetEase(for: songID)
+        if cached.hit {
+            completion(cached.value)
+            return
+        }
+        fetchNetEaseLyric(songID: songID) { result in
+            context.storeNetEase(result, for: songID)
+            completion(result)
         }
     }
 
@@ -392,7 +717,6 @@ final class MultiSourceLyricService {
             let lrc = ((root["lrc"] as? [String: Any])?["lyric"] as? String) ?? ""
             let ytlrc = ((root["ytlrc"] as? [String: Any])?["lyric"] as? String) ?? ""
             let tlyric = ((root["tlyric"] as? [String: Any])?["lyric"] as? String) ?? ""
-            let transSource = !ytlrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ytlrc : tlyric
 
             var lines: [LyricLine] = []
             var source = ""
@@ -402,78 +726,127 @@ final class MultiSourceLyricService {
                 if !parsed.isEmpty {
                     lines = parsed
                     source = "NetEase-YRC"
-                    isWordByWord = true
+                    isWordByWord = parsed.contains { ($0.words?.isEmpty == false) }
                 }
             }
             if lines.isEmpty && !lrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                lines = LRCUtility.parseLRC(lrc).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                lines = LRCUtility.parseLRC(lrc).filter { !LyricTextNormalizer.cleanLineText($0.text).isEmpty }
                 source = "NetEase-LRC"
+                isWordByWord = lines.contains { ($0.words?.isEmpty == false) }
             }
             guard !lines.isEmpty else {
                 completion(nil)
                 return
             }
-            if !transSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                LRCUtility.attachTranslations(to: &lines, from: transSource)
+
+            // Pair ytlrc with YRC and tlyric with LRC first, then cross-supplement any remaining gaps
+            let primaryTrans = isWordByWord
+                ? (!ytlrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ytlrc : tlyric)
+                : (!tlyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? tlyric : ytlrc)
+            let secondaryTrans = isWordByWord ? tlyric : ytlrc
+
+            if !primaryTrans.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                LRCUtility.attachTranslations(to: &lines, from: primaryTrans)
             }
-            let hasTranslation = lines.contains { !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if secondaryTrans != primaryTrans && !secondaryTrans.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                LRCUtility.attachTranslations(to: &lines, from: secondaryTrans)
+            }
+
+            let hasTranslation = lines.contains { !LyricTextNormalizer.cleanLineText($0.translation ?? "").isEmpty }
             completion(LyricFetchResult(lines: lines, source: source, isWordByWord: isWordByWord, hasTranslation: hasTranslation))
         }
     }
 
-    // MARK: - QQ Music
+    // MARK: - QQ Music (multi-candidate search + lyric)
 
-    private func findQQSongMid(title: String, artist: String, duration: TimeInterval, completion: @escaping (String?) -> Void) {
-        let query = [title, artist].filter { !$0.isEmpty }.joined(separator: " ")
+    private func findQQCandidates(title: String, artist: String, duration: TimeInterval, completion: @escaping ([String]) -> Void) {
+        let queries = TrackQueryNormalizer.searchQueries(title: title, artist: artist)
+            .map { [$0.title, $0.artist].filter { !$0.isEmpty }.joined(separator: " ") }
+        searchQQLadder(queries: queries, index: 0, wantedTitle: title, wantedArtist: artist, duration: duration, collected: [:], completion: completion)
+    }
+
+    private func searchQQLadder(
+        queries: [String],
+        index: Int,
+        wantedTitle: String,
+        wantedArtist: String,
+        duration: TimeInterval,
+        collected: [String: Double],
+        completion: @escaping ([String]) -> Void
+    ) {
+        let sorted = collected
+            .filter { $0.value >= TrackQueryNormalizer.minimumAcceptableScore }
+            .sorted { $0.value > $1.value }
+        if index >= queries.count || (sorted.count >= 2 && (sorted.first?.value ?? 0) >= 3.8) {
+            completion(sorted.prefix(3).map { $0.key })
+            return
+        }
+
         var components = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp")
         components?.queryItems = [
-            URLQueryItem(name: "w", value: query),
+            URLQueryItem(name: "w", value: queries[index]),
             URLQueryItem(name: "format", value: "json"),
             URLQueryItem(name: "p", value: "1"),
-            URLQueryItem(name: "n", value: "5"),
+            URLQueryItem(name: "n", value: "10"),
             URLQueryItem(name: "cr", value: "1"),
             URLQueryItem(name: "new_json", value: "1")
         ]
         guard let url = components?.url else {
-            completion(nil)
+            searchQQLadder(queries: queries, index: index + 1, wantedTitle: wantedTitle, wantedArtist: wantedArtist, duration: duration, collected: collected, completion: completion)
             return
         }
+
         requestJSON(url: url, headers: ["User-Agent": userAgent, "Referer": "https://y.qq.com/"]) { [weak self] json, _ in
-            guard let self = self,
-                  let root = json as? [String: Any],
-                  let data = root["data"] as? [String: Any],
-                  let songRoot = data["song"] as? [String: Any],
-                  let list = songRoot["list"] as? [[String: Any]],
-                  !list.isEmpty else {
-                completion(nil)
+            guard let self = self else {
+                completion(sorted.prefix(3).map { $0.key })
                 return
             }
-            var bestMid: String?
-            var bestScore = -Double.greatestFiniteMagnitude
-            for item in list {
-                let mid = (item["mid"] as? String) ?? (item["songmid"] as? String) ?? ""
-                guard !mid.isEmpty else { continue }
-                let name = (item["name"] as? String) ?? (item["title"] as? String) ?? ""
-                let singerList = item["singer"] as? [[String: Any]] ?? []
-                let singers = singerList.compactMap { $0["name"] as? String }.joined(separator: " ")
-                let interval = self.asDouble(item["interval"])
-                let score = TrackQueryNormalizer.score(title: name, artist: singers, duration: interval, wantedTitle: title, wantedArtist: artist, wantedDuration: duration)
-                if score > bestScore {
-                    bestScore = score
-                    bestMid = mid
+            var updated = collected
+            if let root = json as? [String: Any],
+               let data = root["data"] as? [String: Any],
+               let songRoot = data["song"] as? [String: Any],
+               let list = songRoot["list"] as? [[String: Any]] {
+                for item in list {
+                    let mid = (item["mid"] as? String) ?? (item["songmid"] as? String) ?? ""
+                    guard !mid.isEmpty else { continue }
+                    let name = (item["name"] as? String) ?? (item["title"] as? String) ?? ""
+                    let singerList = item["singer"] as? [[String: Any]] ?? []
+                    let singers = singerList.compactMap { $0["name"] as? String }.joined(separator: " ")
+                    let interval = self.asDouble(item["interval"])
+                    let score = TrackQueryNormalizer.score(
+                        title: name,
+                        artist: singers,
+                        duration: interval,
+                        wantedTitle: wantedTitle,
+                        wantedArtist: wantedArtist,
+                        wantedDuration: duration
+                    )
+                    if score > (updated[mid] ?? -Double.greatestFiniteMagnitude) {
+                        updated[mid] = score
+                    }
                 }
             }
-            completion(bestMid)
+            self.searchQQLadder(
+                queries: queries,
+                index: index + 1,
+                wantedTitle: wantedTitle,
+                wantedArtist: wantedArtist,
+                duration: duration,
+                collected: updated,
+                completion: completion
+            )
         }
     }
 
-    private func fetchQQ(title: String, artist: String, duration: TimeInterval, completion: @escaping (LyricFetchResult?) -> Void) {
-        findQQSongMid(title: title, artist: artist, duration: duration) { [weak self] mid in
-            guard let self = self, let mid = mid, !mid.isEmpty else {
-                completion(nil)
-                return
-            }
-            self.fetchQQLyric(songMid: mid, completion: completion)
+    private func fetchQQLyricCached(songMid: String, context: FetchContext, completion: @escaping (LyricFetchResult?) -> Void) {
+        let cached = context.cachedQQ(for: songMid)
+        if cached.hit {
+            completion(cached.value)
+            return
+        }
+        fetchQQLyric(songMid: songMid) { result in
+            context.storeQQ(result, for: songMid)
+            completion(result)
         }
     }
 
@@ -490,51 +863,34 @@ final class MultiSourceLyricService {
             guard let self = self, let root = json as? [String: Any] else { completion(nil); return }
             let lyricText = self.decodeQQText(root["lyric"] as? String ?? "")
             let transText = self.decodeQQText(root["trans"] as? String ?? "")
-            var lines = LRCUtility.parseLRC(lyricText).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            var lines = LRCUtility.parseLRC(lyricText).filter { !LyricTextNormalizer.cleanLineText($0.text).isEmpty }
             guard !lines.isEmpty else { completion(nil); return }
             if !transText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 LRCUtility.attachTranslations(to: &lines, from: transText)
             }
-            let hasTranslation = lines.contains { !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            completion(LyricFetchResult(lines: lines, source: "QQ", isWordByWord: false, hasTranslation: hasTranslation))
+            let hasWords = lines.contains { ($0.words?.isEmpty == false) }
+            let hasTranslation = lines.contains { !LyricTextNormalizer.cleanLineText($0.translation ?? "").isEmpty }
+            completion(LyricFetchResult(lines: lines, source: "QQ", isWordByWord: hasWords, hasTranslation: hasTranslation))
         }
     }
 
     private func decodeQQText(_ raw: String) -> String {
         let compact = raw.components(separatedBy: .whitespacesAndNewlines).joined()
-        if let data = Data(base64Encoded: compact, options: .ignoreUnknownCharacters), let decoded = String(data: data, encoding: .utf8) {
-            return Self.decodeHTMLEntities(decoded)
+        if let data = Data(base64Encoded: compact, options: .ignoreUnknownCharacters),
+           let decoded = String(data: data, encoding: .utf8) {
+            return LyricTranslator.decodeHTMLEntities(decoded)
         }
-        return Self.decodeHTMLEntities(raw)
-    }
-
-    private static func decodeHTMLEntities(_ text: String) -> String {
-        var result = text
-        let replacements = [
-            ("&apos;", "'"),
-            ("&#39;", "'"),
-            ("&#x27;", "'"),
-            ("&quot;", "\""),
-            ("&lt;", "<"),
-            ("&gt;", ">"),
-            ("&nbsp;", " "),
-            ("&#10;", "\n"),
-            ("&#x0A;", "\n"),
-            ("&#xA;", "\n"),
-            ("&amp;", "&")
-        ]
-        for (entity, value) in replacements {
-            result = result.replacingOccurrences(of: entity, with: value)
-        }
-        return result
+        return LyricTranslator.decodeHTMLEntities(raw)
     }
 
     // MARK: - LRCLIB fallback
 
     private func fetchLRCLIB(title: String, artist: String, album: String, duration: TimeInterval, completion: @escaping (LyricFetchResult?) -> Void) {
+        let cleanedTitle = TrackQueryNormalizer.cleanTitle(title)
+        let primaryArtist = TrackQueryNormalizer.primaryArtist(artist)
         var query = [
-            URLQueryItem(name: "track_name", value: title),
-            URLQueryItem(name: "artist_name", value: artist)
+            URLQueryItem(name: "track_name", value: cleanedTitle),
+            URLQueryItem(name: "artist_name", value: primaryArtist)
         ]
         if !album.isEmpty { query.append(URLQueryItem(name: "album_name", value: album)) }
         if duration > 0 { query.append(URLQueryItem(name: "duration", value: String(Int(duration.rounded())))) }
@@ -545,9 +901,11 @@ final class MultiSourceLyricService {
             if let root = json as? [String: Any],
                let synced = root["syncedLyrics"] as? String,
                !synced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let lines = LRCUtility.parseLRC(synced).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                let lines = LRCUtility.parseLRC(synced).filter { !LyricTextNormalizer.cleanLineText($0.text).isEmpty }
                 if !lines.isEmpty {
-                    completion(LyricFetchResult(lines: lines, source: "LRCLIB", isWordByWord: false, hasTranslation: false))
+                    let hasWords = lines.contains { ($0.words?.isEmpty == false) }
+                    let hasTrans = lines.contains { !LyricTextNormalizer.cleanLineText($0.translation ?? "").isEmpty }
+                    completion(LyricFetchResult(lines: lines, source: "LRCLIB", isWordByWord: hasWords, hasTranslation: hasTrans))
                     return
                 }
             }
@@ -556,9 +914,11 @@ final class MultiSourceLyricService {
     }
 
     private func fetchLRCLIBSearch(title: String, artist: String, duration: TimeInterval, completion: @escaping (LyricFetchResult?) -> Void) {
+        let baseTitle = TrackQueryNormalizer.baseTitle(title)
+        let primaryArtist = TrackQueryNormalizer.primaryArtist(artist)
         let query = [
-            URLQueryItem(name: "track_name", value: title),
-            URLQueryItem(name: "artist_name", value: artist)
+            URLQueryItem(name: "track_name", value: baseTitle),
+            URLQueryItem(name: "artist_name", value: primaryArtist)
         ]
         guard let url = makeURL(path: "/api/search", query: query) else { completion(nil); return }
 
@@ -572,16 +932,28 @@ final class MultiSourceLyricService {
                 let name = track["trackName"] as? String ?? ""
                 let singer = track["artistName"] as? String ?? ""
                 let trackDuration = self.asDouble(track["duration"])
-                let score = TrackQueryNormalizer.score(title: name, artist: singer, duration: trackDuration, wantedTitle: title, wantedArtist: artist, wantedDuration: duration)
+                let score = TrackQueryNormalizer.score(
+                    title: name,
+                    artist: singer,
+                    duration: trackDuration,
+                    wantedTitle: title,
+                    wantedArtist: artist,
+                    wantedDuration: duration
+                )
                 if score > bestScore {
                     bestScore = score
                     bestSynced = synced
                 }
             }
-            guard let synced = bestSynced else { completion(nil); return }
-            let lines = LRCUtility.parseLRC(synced).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            guard let synced = bestSynced, bestScore >= TrackQueryNormalizer.minimumAcceptableScore else {
+                completion(nil)
+                return
+            }
+            let lines = LRCUtility.parseLRC(synced).filter { !LyricTextNormalizer.cleanLineText($0.text).isEmpty }
             guard !lines.isEmpty else { completion(nil); return }
-            completion(LyricFetchResult(lines: lines, source: "LRCLIB", isWordByWord: false, hasTranslation: false))
+            let hasWords = lines.contains { ($0.words?.isEmpty == false) }
+            let hasTrans = lines.contains { !LyricTextNormalizer.cleanLineText($0.translation ?? "").isEmpty }
+            completion(LyricFetchResult(lines: lines, source: "LRCLIB", isWordByWord: hasWords, hasTranslation: hasTrans))
         }
     }
 
@@ -592,113 +964,6 @@ final class MultiSourceLyricService {
         components.path = path
         components.queryItems = query
         return components.url
-    }
-
-    // MARK: - Translation fallback
-
-    private func translateLines(_ input: [LyricLine], completion: @escaping ([LyricLine]) -> Void) {
-        var lines = input
-        let targetIndices = lines.indices.filter {
-            !lines[$0].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && (lines[$0].translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        guard !targetIndices.isEmpty else { completion(lines); return }
-
-        var batches: [[Int]] = []
-        var start = 0
-        while start < targetIndices.count {
-            let end = min(start + 25, targetIndices.count)
-            batches.append(Array(targetIndices[start..<end]))
-            start = end
-        }
-
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var outputs: [Int: [String]] = [:]
-
-        for (batchIndex, batch) in batches.enumerated() {
-            group.enter()
-            let joined = batch.map { input[$0].text.replacingOccurrences(of: "|||", with: " ") }.joined(separator: "|||")
-            requestTranslation(text: joined) { translated in
-                if let translated = translated {
-                    let parts = translated.components(separatedBy: "|||").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    if parts.count == batch.count {
-                        lock.lock()
-                        outputs[batchIndex] = parts
-                        lock.unlock()
-                    } else if batch.count == 1, !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        lock.lock()
-                        outputs[batchIndex] = [translated.trimmingCharacters(in: .whitespacesAndNewlines)]
-                        lock.unlock()
-                    }
-                }
-                group.leave()
-            }
-        }
-
-        group.notify(queue: .main) {
-            for (batchIndex, batch) in batches.enumerated() {
-                guard let parts = outputs[batchIndex], parts.count == batch.count else { continue }
-                for (offset, lineIndex) in batch.enumerated() {
-                    let value = parts[offset].trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !value.isEmpty {
-                        lines[lineIndex].translation = value
-                    }
-                }
-            }
-            completion(lines)
-        }
-    }
-
-    private func requestTranslation(text: String, completion: @escaping (String?) -> Void) {
-        translateWithGoogle(text: text) { [weak self] result in
-            if let result = result, !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                completion(result)
-                return
-            }
-            self?.translateWithMyMemory(text: text, completion: completion)
-        }
-    }
-
-    private func translateWithGoogle(text: String, completion: @escaping (String?) -> Void) {
-        var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")
-        components?.queryItems = [
-            URLQueryItem(name: "client", value: "gtx"),
-            URLQueryItem(name: "sl", value: "auto"),
-            URLQueryItem(name: "tl", value: "zh-CN"),
-            URLQueryItem(name: "dt", value: "t"),
-            URLQueryItem(name: "q", value: text)
-        ]
-        guard let url = components?.url else { completion(nil); return }
-        requestJSON(url: url, headers: ["User-Agent": userAgent], timeout: 6) { json, _ in
-            guard let root = json as? [Any], let segments = root.first as? [Any] else { completion(nil); return }
-            var output = ""
-            for segment in segments {
-                if let parts = segment as? [Any], let piece = parts.first as? String {
-                    output += piece
-                }
-            }
-            completion(output.isEmpty ? nil : output)
-        }
-    }
-
-    private func translateWithMyMemory(text: String, completion: @escaping (String?) -> Void) {
-        var components = URLComponents(string: "https://api.mymemory.translated.net/get")
-        components?.queryItems = [
-            URLQueryItem(name: "q", value: text),
-            URLQueryItem(name: "langpair", value: "autodetect|zh-CN")
-        ]
-        guard let url = components?.url else { completion(nil); return }
-        requestJSON(url: url, headers: ["User-Agent": userAgent], timeout: 6) { json, _ in
-            guard let root = json as? [String: Any],
-                  let responseData = root["responseData"] as? [String: Any],
-                  let translated = responseData["translatedText"] as? String else {
-                completion(nil)
-                return
-            }
-            let cleaned = Self.decodeHTMLEntities(translated)
-            completion(cleaned.isEmpty ? nil : cleaned)
-        }
     }
 
     // MARK: - Cache
@@ -719,8 +984,14 @@ final class MultiSourceLyricService {
         return String(hash, radix: 16)
     }
 
+    private func removeDiskCache(key: String) {
+        guard let url = cacheFileURL(key: key) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
     private func loadDiskCache(key: String) -> LyricFetchResult? {
-        guard let url = cacheFileURL(key: key), let data = try? Data(contentsOf: url),
+        guard let url = cacheFileURL(key: key),
+              let data = try? Data(contentsOf: url),
               let cached = try? JSONDecoder().decode(CachedLyrics.self, from: data) else { return nil }
         return LyricFetchResult(
             lines: cached.lines,
@@ -732,7 +1003,7 @@ final class MultiSourceLyricService {
     }
 
     private func saveDiskCache(_ result: LyricFetchResult, key: String) {
-        guard let url = cacheFileURL(key: key) else { return }
+        guard !result.lines.isEmpty, let url = cacheFileURL(key: key) else { return }
         let payload = CachedLyrics(
             lines: result.lines,
             source: result.source,
