@@ -78,14 +78,12 @@ final class MultiSourceLyricService {
         artist: String,
         album: String,
         duration: TimeInterval,
+        storeID: String = "",
         forceRefresh: Bool = false,
         onUpdate: @escaping (LyricFetchResult) -> Void
     ) {
         let roundedDuration = duration > 0 ? Int(duration.rounded()) : 0
-        let korean = TrackQueryNormalizer.isRiseOriginal(title: title, artist: artist, album: album, duration: duration)
-        let title = korean ? "눈, 코, 입" : title
-        let artist = korean ? "TAEYANG" : artist
-        let key = "v3.1_\(album.lowercased())|\(artist.lowercased())|\(title.lowercased())|\(roundedDuration)"
+        let key = "v4.0_\(storeID)|\(album.lowercased())|\(artist.lowercased())|\(title.lowercased())|\(roundedDuration)"
 
         if forceRefresh {
             cacheLock.lock()
@@ -115,9 +113,11 @@ final class MultiSourceLyricService {
         var qqMids: [String] = []
 
         searchGroup.enter()
-        findNetEaseCandidates(title: title, artist: artist, duration: duration) { ids in
-            ncmIDs = ids
-            searchGroup.leave()
+        lookupNames(title: title, artist: artist, album: album, duration: duration, storeID: storeID) { names in
+            self.findNetEaseCandidates(names: names) { ids in
+                ncmIDs = ids
+                searchGroup.leave()
+            }
         }
 
         searchGroup.enter()
@@ -137,7 +137,7 @@ final class MultiSourceLyricService {
                 context: context
             ) { [weak self] wordResult in
                 guard let self = self else { return }
-                if let wordResult = wordResult, !korean || LyricLanguageDetector.detectSourceLanguage(lines: wordResult.lines) == "ko" {
+                if let wordResult = wordResult {
                     self.supplementTranslations(
                         result: wordResult,
                         ncmIDs: ncmIDs,
@@ -158,7 +158,7 @@ final class MultiSourceLyricService {
                     context: context
                 ) { [weak self] lineResult in
                     guard let self = self else { return }
-                    if let lineResult = lineResult, !korean || LyricLanguageDetector.detectSourceLanguage(lines: lineResult.lines) == "ko" {
+                    if let lineResult = lineResult {
                         self.supplementTranslations(
                             result: lineResult,
                             ncmIDs: ncmIDs,
@@ -245,14 +245,21 @@ final class MultiSourceLyricService {
                 return
             }
 
-            let best = candidates.max { lhs, rhs in
-                let lCov = self.translationCoverage(lines: lhs.result.lines)
-                let rCov = self.translationCoverage(lines: rhs.result.lines)
-                let lScore = Double(lhs.priority) + (lCov >= 0.5 ? 2.5 : lCov * 2.0)
-                let rScore = Double(rhs.priority) + (rCov >= 0.5 ? 2.5 : rCov * 2.0)
-                return lScore < rScore
+            let reference = ncmIDs.first.flatMap { context.cachedNetEase(for: $0).value }
+            let eligible = candidates.filter { c in
+                guard let ref = reference, ref.lines.count >= 5 else { return true }
+                return AutoSync.compatible(ref.lines, c.result.lines)
             }
-            completion(best?.result)
+            let ranked = eligible.map { c in
+                (result: c.result, score: AutoSync.quality(c.result.lines) * 4 + Double(c.priority) * 0.25
+                    + self.translationCoverage(lines: c.result.lines) * 0.1)
+            }.sorted { $0.score > $1.score }
+            guard let best = ranked.first else { completion(nil); return }
+            let peers = ranked.dropFirst().map { $0.result.lines }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let adjusted = AutoSync.calibrate(best.result, peers: peers)
+                DispatchQueue.main.async { completion(adjusted) }
+            }
         }
     }
 
@@ -283,6 +290,7 @@ final class MultiSourceLyricService {
                 let rCov = self.translationCoverage(lines: rhs.result.lines)
                 let lHasTrans = lCov >= 0.4
                 let rHasTrans = rCov >= 0.4
+                if lhs.order == 0 || rhs.order == 0 { return lhs.order < rhs.order }
                 if lHasTrans != rHasTrans { return lHasTrans }
                 if abs(lCov - rCov) > 0.25 { return lCov > rCov }
                 return lhs.order < rhs.order
@@ -551,25 +559,48 @@ final class MultiSourceLyricService {
 
     // MARK: - NetEase (multi-candidate search + lyric v1)
 
-    private func findNetEaseCandidates(title: String, artist: String, duration: TimeInterval, completion: @escaping ([Int64]) -> Void) {
-        let queries = TrackQueryNormalizer.searchQueries(title: title, artist: artist)
+    private func lookupNames(title: String, artist: String, album: String, duration: Double,
+                             storeID: String, completion: @escaping (RecordingNames) -> Void) {
+        var names = RecordingNames(titles: [title], artists: [artist], albums: [album], duration: duration)
+        guard let id = UInt64(storeID), id > 0 else { completion(names); return }
+        let group = DispatchGroup()
+        for region in ["us", "kr", "jp", "cn"] {
+            guard let url = URL(string: "https://itunes.apple.com/lookup?id=\(id)&country=\(region)") else { continue }
+            group.enter()
+            requestJSON(url: url, headers: [:], timeout: 2) { json, _ in
+                // requestJSON delivers on the main queue.
+                if let rows = (json as? [String: Any])?["results"] as? [[String: Any]] {
+                    for row in rows { names.add(row, storeID: storeID) }
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { completion(names) }
+    }
+
+    private func findNetEaseCandidates(names: RecordingNames, completion: @escaping ([Int64]) -> Void) {
+        var queries = TrackQueryNormalizer.searchQueries(title: names.titles[0], artist: names.artists[0])
             .map { [$0.title, $0.artist].filter { !$0.isEmpty }.joined(separator: " ") }
-        searchNetEaseLadder(queries: queries, index: 0, wantedTitle: title, wantedArtist: artist, duration: duration, collected: [:], completion: completion)
+        let latin = names.artists.first { !$0.isEmpty && $0.allSatisfy { $0.isASCII } } ?? names.artists[0]
+        for t in names.titles.reversed() {
+            let q = t + " " + latin
+            if !queries.contains(q) { queries.insert(q, at: min(1, queries.count)) }
+        }
+        searchNetEaseLadder(queries: Array(queries.prefix(6)), index: 0, names: names, collected: [:], completion: completion)
     }
 
     private func searchNetEaseLadder(
         queries: [String],
         index: Int,
-        wantedTitle: String,
-        wantedArtist: String,
-        duration: TimeInterval,
+        names: RecordingNames,
         collected: [Int64: Double],
         completion: @escaping ([Int64]) -> Void
     ) {
         let sorted = collected
             .filter { $0.value >= TrackQueryNormalizer.minimumAcceptableScore }
             .sorted { $0.value > $1.value }
-        if index >= queries.count || (sorted.count >= 3 && (sorted.first?.value ?? 0) >= 3.8) {
+        if let best = sorted.first, best.value >= 7 { completion([best.key]); return }
+        if index >= queries.count || (index >= names.titles.count && (sorted.first?.value ?? 0) >= 5.6) {
             completion(sorted.prefix(5).map { $0.key })
             return
         }
@@ -590,14 +621,10 @@ final class MultiSourceLyricService {
                 if durationMs > 0 {
                     candidateDuration = durationMs > 100 ? durationMs / 1000.0 : durationMs
                 }
-                let score = TrackQueryNormalizer.score(
-                    title: name,
-                    artist: artists,
-                    duration: candidateDuration,
-                    wantedTitle: wantedTitle,
-                    wantedArtist: wantedArtist,
-                    wantedDuration: duration
-                )
+                let album = (song["al"] ?? song["album"]) as? [String: Any]
+                let aliases = ["alias", "alia", "tns", "transNames"].flatMap { song[$0] as? [String] ?? [] }
+                let score = names.rank(title: name, aliases: aliases, artist: artists,
+                                       album: album?["name"] as? String ?? "", seconds: candidateDuration ?? 0)
                 if score > (updated[songID] ?? -Double.greatestFiniteMagnitude) {
                     updated[songID] = score
                 }
@@ -605,9 +632,7 @@ final class MultiSourceLyricService {
             self.searchNetEaseLadder(
                 queries: queries,
                 index: index + 1,
-                wantedTitle: wantedTitle,
-                wantedArtist: wantedArtist,
-                duration: duration,
+                names: names,
                 collected: updated,
                 completion: completion
             )

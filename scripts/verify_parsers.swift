@@ -97,14 +97,37 @@ enum VerifyParsers {
         ]), "English song with Chinese credits must NOT be classified as Chinese")
         expect(LyricTranslator.decodeHTMLEntities("you&#39;ve &amp; &#x2019;ok&#8217;") == "you've & ’ok’", "HTML entity decoding failed")
 
+        var catalog = RecordingNames(titles: ["Morning"], artists: ["歌手"], albums: ["Sky"], duration: 230)
+        let row: [String: Any] = ["trackId": 42, "trackTimeMillis": 229990, "trackName": "아침", "artistName": "Singer"]
+        catalog.add(row, storeID: "41")
+        expect(catalog.titles.count == 1, "Reject unrelated Apple ID")
+        catalog.add(row, storeID: "42")
+        let original = catalog.rank(title: "아침", aliases: [], artist: "Singer", album: "Sky", seconds: 229.99)
+        let alternate = catalog.rank(title: "Morning", aliases: [], artist: "Singer", album: "Other", seconds: 232)
+        expect(original > alternate && original > 7, "Localized album recording")
+        expect(catalog.rank(title: "Morning (Live)", aliases: [], artist: "Singer", album: "Sky", seconds: 230) < 0, "Reject live")
+        func fixture(_ offset: Double, endDelta: Double = 0) -> [LyricLine] {
+            ["一起走", "看星空", "等日出", "向前走"].enumerated().map { i, text in
+                let t = Double(i * 4 + 10)
+                let first = LyricWord(text: String(text.prefix(2)), startTime: t + offset, duration: 1 - offset)
+                let last = LyricWord(text: String(text.suffix(1)), startTime: t + 1, duration: 1 + endDelta)
+                return LyricLine(startTime: t + offset, endTime: t + 2 + endDelta, text: text, translation: nil, words: [first, last])
+            }
+        }
+        let baseline = LyricFetchResult(lines: fixture(0), source: "Sample", isWordByWord: true, hasTranslation: false)
+        let aligned = AutoSync.calibrate(baseline, peers: [fixture(0.14), fixture(0.16)])
+        expect(abs(aligned.lines[0].words![0].startTime - 10.15) < 0.001, "Onset consensus")
+        expect(aligned.lines[0].words!.last == baseline.lines[0].words!.last, "Stable ending")
+        expect(AutoSync.calibrate(baseline, peers: [fixture(0.2, endDelta: 0.4)]).lines == baseline.lines, "Different recording")
+        expect(AutoSync.calibrate(baseline, peers: [fixture(-0.2), fixture(0.2)]).lines == baseline.lines, "Conflicting clocks")
+        expect(AutoSync.calibrate(baseline, peers: []).lines == baseline.lines, "Single source")
+        expect(abs(AutoSync.calibrate(baseline, peers: [fixture(0.16)]).lines[0].words![0].startTime - 10.08) < 0.001, "Conservative two-source shift")
         let timing = LyricLine(startTime: 30.26, endTime: 32.06, text: "测试", translation: nil,
             words: [LyricWord(text: "测", startTime: 30.26, duration: 1.16),
                     LyricWord(text: "试", startTime: 31.42, duration: 0.64)])
         expect(timing.sweepTime(30.35, delayMS: 150) < 30.26, "Onset gate")
         expect(timing.sweepTime(31.42, delayMS: 150) == 31.42, "Last word unchanged")
         expect(timing.sweepTime(30.35, delayMS: 0) == 30.35, "No default shift")
-        expect(TrackQueryNormalizer.isRiseOriginal(title: "Eyes, Nose, Lips", artist: "太陽", album: "Rise", duration: 229.99), "Rise original")
-        expect(!TrackQueryNormalizer.isRiseOriginal(title: "Eyes, Nose, Lips", artist: "TAEYANG", album: "Single", duration: 232), "Separate Japanese recording")
         expect(TrackQueryNormalizer.normalizedForCompare("王傑") == TrackQueryNormalizer.normalizedForCompare("王杰"), "Traditional artist")
         for (text, lang) in [("ひらがなのテスト", "ja"), ("오늘도 함께 걸어요", "ko"), ("Walking together", "en")] {
             let sample = LyricLine(startTime: 0, endTime: 2, text: text, translation: nil, words: nil)

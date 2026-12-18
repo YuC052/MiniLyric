@@ -279,12 +279,14 @@ enum TrackQueryNormalizer {
         return first.isEmpty ? cleaned : first
     }
 
-    static func isRiseOriginal(title: String, artist: String, album: String, duration: Double) -> Bool {
-        let record = normalizedForCompare(cleanTitle(album))
-        return ["eyesnoselips", "눈코입", "眼鼻嘴"].contains(normalizedForCompare(title))
-            && ["taeyang", "太阳", "太陽", "태양", "solfrombigbang"].contains(normalizedForCompare(artist))
-            && (record == "rise" || (record.isEmpty && abs(duration - 230) < 1))
-            && (duration == 0 || abs(duration - 230) < 1.5)
+    static func versionCompatible(_ candidate: String, _ target: String) -> Bool {
+        let tags = extractVersionTags(candidate)
+        let wanted = extractVersionTags(target)
+        let versions: Set<String> = ["live", "instrumental", "speed", "remix", "cover"]
+        if tags.intersection(versions) != wanted.intersection(versions) { return false }
+        let languages: Set<String> = ["ko", "ja", "en", "zh"]
+        return tags.isDisjoint(with: languages) || wanted.isDisjoint(with: languages) ||
+            tags.intersection(languages) == wanted.intersection(languages)
     }
 
     static func searchQueries(title: String, artist: String) -> [(title: String, artist: String)] {
@@ -354,7 +356,8 @@ enum TrackQueryNormalizer {
         var tags: Set<String> = []
         for entry in versionKeywords {
             for token in entry.tokens {
-                if lower.contains(token) {
+                let boundary = token.allSatisfy { $0.isASCII && $0.isLetter }
+                if boundary ? lower.range(of: "(?<![a-z])" + token + "(?![a-z])", options: .regularExpression) != nil : lower.contains(token) {
                     tags.insert(entry.tag)
                     break
                 }
@@ -366,6 +369,7 @@ enum TrackQueryNormalizer {
     static let minimumAcceptableScore: Double = 1.6
 
     static func score(title: String, artist: String, duration: TimeInterval?, wantedTitle: String, wantedArtist: String, wantedDuration: TimeInterval) -> Double {
+        guard versionCompatible(title, wantedTitle) else { return -5 }
         let candCleanTitle = normalizedForCompare(cleanTitle(title))
         let candBaseTitle = normalizedForCompare(baseTitle(title))
         let targetCleanTitle = normalizedForCompare(cleanTitle(wantedTitle))

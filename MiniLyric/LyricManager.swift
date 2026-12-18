@@ -98,7 +98,7 @@ final class LyricManager: ObservableObject {
         let album = item.albumTitle ?? ""
         let duration = item.playbackDuration
         let roundedDuration = duration > 0 ? Int(duration.rounded()) : 0
-        let songID = "\(title)|\(artist)|\(album)|\(roundedDuration)"
+        let songID = "\(item.playbackStoreID)|\(title)|\(artist)|\(album)|\(roundedDuration)"
 
         if songID != lastSongID && !title.isEmpty {
             let forceRefresh = pendingForceRefresh
@@ -128,6 +128,7 @@ final class LyricManager: ObservableObject {
                 artist: artist,
                 album: album,
                 duration: duration,
+                storeID: item.playbackStoreID,
                 forceRefresh: forceRefresh
             ) { [weak self] result in
                 guard let self = self else { return }

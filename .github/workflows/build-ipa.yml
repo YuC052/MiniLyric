@@ -16,6 +16,7 @@ jobs:
       - name: Run Swift parser & normalizer verification tests
         run: |
           swiftc \
+            MiniLyric/AutoSync.swift \
             MiniLyric/LyricModels.swift \
             MiniLyric/LyricWordProviders.swift \
             MiniLyric/LyricTranslator.swift \
@@ -54,38 +55,3 @@ jobs:
         with:
           name: MiniLyric-unsigned-ipa
           path: MiniLyric-unsigned.ipa
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
