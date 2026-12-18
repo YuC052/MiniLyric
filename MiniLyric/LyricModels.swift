@@ -269,7 +269,7 @@ enum TrackQueryNormalizer {
         let cleanedArtist = cleanTitle(artist)
         let mainArtist = primaryArtist(artist)
 
-        var candidates: [(String, String)] = [
+        let candidates: [(String, String)] = [
             (cleanedTitle, mainArtist),
             (strippedTitle, mainArtist),
             (cleanedTitle, cleanedArtist),
